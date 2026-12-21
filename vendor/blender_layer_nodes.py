@@ -875,6 +875,17 @@ color projected_sample(string filename, vector q, vector weights,
     return plane_y*weights[1] + plane_x*weights[0] + plane_z*weights[2];
 }
 
+// Swatch diffuse and remap textures hold sRGB. OSL's texture() returns the raw bytes.
+float srgb_channel(float v)
+{
+    return v <= 0.04045 ? v/12.92 : pow((v+0.055)/1.055, 2.4);
+}
+
+color srgb_to_linear(color c)
+{
+    return color(srgb_channel(c[0]), srgb_channel(c[1]), srgb_channel(c[2]));
+}
+
 color sat_contrast(color value, float saturation, float contrast)
 {
     float lum = sqrt(value[0]*value[0]*0.2126
@@ -969,6 +980,8 @@ color sat_contrast(color value, float saturation, float contrast)
                     expr = f"color(atlas_height({_osl_quote(path)}, su_{ordinal}, tv_{ordinal}, {lod}))"
                 elif is_height and not projected:
                     expr = f"height_colour({expr})"
+                if slot == "pDiffuseTexture":
+                    expr = f"srgb_to_linear({expr})"
             else:
                 expr = fallback
             out.append(f"    color {var} = {expr};\n")
@@ -1003,8 +1016,8 @@ color sat_contrast(color value, float saturation, float contrast)
             remap_v = remap_idx * 0.0625 + 0.03125
             if bpy.app.version >= (5, 0, 0):
                 remap_v = 1.0 - remap_v
-            out.append(f"    color remap_{ordinal} = texture({_osl_quote(remap_path)}, "
-                       f"remap_u_{ordinal}, {remap_v:.9g}, \"missingcolor\", color(1.0,0.0,1.0));\n")
+            out.append(f"    color remap_{ordinal} = srgb_to_linear(texture({_osl_quote(remap_path)}, "
+                       f"remap_u_{ordinal}, {remap_v:.9g}, \"missingcolor\", color(1.0,0.0,1.0)));\n")
             colour_var = f"remap_{ordinal}"
         satv = p.get("pDiffuseSaturation", [1.0])[0]
         contrast = p.get("pDiffuseContrast", [1.0])[0]
@@ -2106,6 +2119,12 @@ def build(layers, mask_dir, mask_prefix, mat_name="JWE3_Layered", bump_distance=
     mat["jwe3_projection_position_center"] = tuple(projection_position_center)
     mat["jwe3_layer_backend"] = backend
     mat["jwe3_mask_prefix"] = mask_prefix
+    # Materials are reused by name. A new stack has no baked maps and no earlier base diffuse.
+    for key in ("jwe3_live_normal", "jwe3_live_layer", "jwe3_base_diffuse"):
+        if key in mat:
+            del mat[key]
+    if base_diffuse_override:
+        mat["jwe3_base_diffuse"] = str(base_diffuse_override)
     layout(nt, dx=320, dy=260)
     _layout_tail(nt, prev, base)
     print(f"{mat.name}: {used} layers wired")
@@ -2154,6 +2173,59 @@ def clear_baked_normal(mat):
         del mat["jwe3_live_normal"]
 
 
+BAKED_LAYERS = "JWE3 Baked Layers"
+LAYER_OUTPUTS = ("Albedo", "Height", "Weight", "Rough")
+
+
+def use_baked_layers(mat, colour_path, data_path):
+    """Take the layer stack's colour, height, colour weight and roughness from baked UV0 maps.
+
+    One node stands in for the live stack, ahead of the base overlay and the palette, so skins and
+    palette edits still work. It becomes `jwe3_last_layer`, where the palette looks for its height.
+    """
+    clear_baked_layers(mat)
+    nt = mat.node_tree
+    live = nt.nodes[mat["jwe3_last_layer"]]
+    g, _, gout = _new_group(f"{BAKED_LAYERS} {mat.name}", [], [
+        (name, "NodeSocketColor" if name == "Albedo" else "NodeSocketFloat") for name in LAYER_OUTPUTS])
+    uv = g.nodes.new("ShaderNodeUVMap")
+    uv.uv_map = "UV0"
+    colour, data = [g.nodes.new("ShaderNodeTexImage") for _ in range(2)]
+    colour.image, data.image = _img(colour_path, noncolor=False), _img(data_path)
+    for tex in (colour, data):
+        tex.extension = "REPEAT"
+        g.links.new(uv.outputs["UV"], tex.inputs["Vector"])
+    split = g.nodes.new("ShaderNodeSeparateColor")
+    g.links.new(data.outputs["Color"], split.inputs["Color"])
+    for name, socket in zip(LAYER_OUTPUTS, (colour.outputs["Color"], *split.outputs)):
+        g.links.new(socket, gout.inputs[name])
+    node = nt.nodes.new("ShaderNodeGroup")
+    node.node_tree = layout(g)
+    node.name = node.label = BAKED_LAYERS
+    node.width = 220
+    node.location = (live.location.x, live.location.y + 320)
+    _move_layer_links(nt, live, node)
+    mat["jwe3_live_layer"], mat["jwe3_last_layer"] = live.name, node.name
+
+
+def clear_baked_layers(mat):
+    """Go back to the live layer colours."""
+    if "jwe3_live_layer" not in mat:
+        return
+    nt = mat.node_tree
+    node = nt.nodes[mat["jwe3_last_layer"]]
+    _move_layer_links(nt, node, nt.nodes[mat["jwe3_live_layer"]])
+    nt.nodes.remove(node)
+    mat["jwe3_last_layer"] = mat["jwe3_live_layer"]
+    del mat["jwe3_live_layer"]
+
+
+def _move_layer_links(nt, old, new):
+    for name in LAYER_OUTPUTS:
+        for socket in [link.to_socket for link in old.outputs[name].links]:
+            nt.links.new(new.outputs[name], socket)
+
+
 def preview_albedo(mat, on=True):
     """Route the final albedo straight to the surface as pure emission, or restore the BSDF.
 
@@ -2191,7 +2263,9 @@ def build_from_json(json_path, mask_dir, mask_prefix, **kw):
     d = json.load(open(json_path))
     kw.setdefault("fgm_path", find_base_fgm(mask_dir, mask_prefix))
     kw.setdefault("mat_name", f"JWE3_{d['species']}_{d['sex']}")
-    return build(d["layers"], mask_dir, mask_prefix, **kw)
+    mat = build(d["layers"], mask_dir, mask_prefix, **kw)
+    mat["jwe3_layers_json"] = str(json_path)
+    return mat
 
 
 def selftest():

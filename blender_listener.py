@@ -346,10 +346,15 @@ def _build_on_object(object_name, mask_dir, mask_prefix, layers_json, base_diffu
 def use_baked_normal(object_name, path, prefix):
     """Point an object's JWE3 layer material at a baked normal map. Returns (ok, message).
 
-    `prefix` is the body the map was baked from, so another dinosaur's map is refused.
+    `prefix` is the body the map was baked from, so another dinosaur's map is refused. Layer
+    colour maps saved beside the normal map by the same bake are used too.
     """
     import bpy
-    sys.path.insert(0, _parent_dir())
+    from pathlib import Path
+    for folder in (_here(), _parent_dir()):
+        if folder not in sys.path:
+            sys.path.insert(0, folder)
+    import bake_layers
     import blender_layer_nodes
 
     obj = bpy.data.objects.get(object_name)
@@ -363,20 +368,70 @@ def use_baked_normal(object_name, path, prefix):
         return False, "Baked normal not found, using layer relief: %s" % path
     blender_layer_nodes.use_baked_normal(mat, path)
     obj["jwe3_baked_normal"] = path
+    maps = bake_layers.map_paths(Path(path))
+    if maps["layer"].is_file() and maps["data"].is_file():
+        blender_layer_nodes.use_baked_layers(mat, str(maps["layer"]), str(maps["data"]))
+        return True, "%s uses %s and its colour maps" % (obj.name, os.path.basename(path))
+    blender_layer_nodes.clear_baked_layers(mat)
     return True, "%s uses %s" % (obj.name, os.path.basename(path))
 
 
+def skin_arguments(mat, species_dir):
+    """Baker arguments for the skin, pattern and base diffuse on `mat`.
+
+    Empty when the material belongs to another dinosaur than the one being baked.
+    """
+    import bpy
+    if mat is None or not os.path.isfile(
+            os.path.join(species_dir, mat.get("jwe3_mask_prefix", "") + ".fgm")):
+        return []
+    arguments = []
+    for flag, key in (("--skin", "jwe3_variant_path"), ("--pattern", "jwe3_pattern_path"),
+                      ("--base-diffuse", "jwe3_base_diffuse")):
+        if mat.get(key):
+            path = bpy.path.abspath(mat[key])
+            if not os.path.isfile(path):
+                raise FileNotFoundError("The loaded skin's file is missing: " + path)
+            arguments += [flag, path]
+    return arguments
+
+
+def baked_skin_warning(obj, fgm_path):
+    """Say so when `fgm_path` changes layer colours that the object's baked maps hold for another skin.
+
+    `jwe3_baked_skin` is the skin the maps were baked with, or empty for none. Maps picked from disk
+    have no record, so they give no warning.
+    """
+    baked = obj.get("jwe3_baked_skin")
+    mat = obj.active_material
+    if baked is None or mat is None or "jwe3_live_layer" not in mat or baked and not os.path.isfile(baked):
+        return ""
+    if not os.path.isfile(mat.get("jwe3_layers_json", "")):       # built before 1.6.0
+        return ""
+    import skin_layers
+    with open(mat["jwe3_layers_json"], encoding="utf-8") as fh:
+        layers = [layer for layer in json.load(fh)["layers"] if layer["used"]]
+    changed = skin_layers.changed_layers(layers, skin_layers.read_skin(baked) if baked else {},
+                                         skin_layers.read_skin(fgm_path))
+    if not changed:
+        return ""
+    return "Baked colours are for %s. This skin changes layer%s %s, so bake again for exact colours" % (
+        os.path.basename(baked) or "no skin", "s" if len(changed) > 1 else "", ", ".join(map(str, changed)))
+
+
 def clear_baked_normal(object_name):
-    """Return an object's material to the live layer relief."""
+    """Return an object's material to the live layer relief and colours."""
     import bpy
     sys.path.insert(0, _parent_dir())
     import blender_layer_nodes
 
     obj = bpy.data.objects[object_name]
-    if "jwe3_baked_normal" in obj:
-        del obj["jwe3_baked_normal"]
+    for key in ("jwe3_baked_normal", "jwe3_baked_skin"):
+        if key in obj:
+            del obj[key]
     if obj.active_material is not None and obj.active_material.node_tree is not None:
         blender_layer_nodes.clear_baked_normal(obj.active_material)
+        blender_layer_nodes.clear_baked_layers(obj.active_material)
 
 
 def _cmd_build(cmd):
@@ -965,9 +1020,11 @@ def import_variant(fgm_path, object_name=None):
         derived = "  [re-mirrored %s]" % ", ".join(remirrored)
     if remirror_failed:
         derived += "  [derived parts NOT regraded: %s]" % "; ".join(remirror_failed)
-    return True, "%s seed %d/%d -> %s (%s textures) -- gradient %s%s%s" % (
+    target, _candidates = _resolve_object(object_name)
+    warning = baked_skin_warning(target, fgm_path)
+    return True, "%s seed %d/%d -> %s (%s textures) -- gradient %s%s%s%s" % (
         os.path.basename(fgm_path), model.seed, model.complexity, object_name,
-        model_species, exact, cross, derived)
+        model_species, exact, cross, derived, "  [%s]" % warning if warning else "")
 
 
 def _cmd_objects(cmd):
@@ -1509,6 +1566,11 @@ def _register_ui():
             # A skipped part is NOT cosmetic: fur_shell and fur_fin OCCLUDE the body almost
             # completely, so an ungraded one silently shows the raw base texture and every colour
             # judgement made against it is wrong. Say so loudly rather than reporting success.
+            warnings = [baked_skin_warning(o, o.active_material["jwe3_variant_path"])
+                        for o in bpy.data.objects if "jwe3_baked_skin" in o and o.active_material
+                        and "jwe3_variant_path" in o.active_material]
+            if any(warnings):
+                sc.jwe3_last_report += ". " + ". ".join(filter(None, warnings))
             if skipped:
                 self.report({"WARNING"}, "%s -- skipped: %s" % (sc.jwe3_last_report, skipped))
             else:
@@ -1523,7 +1585,7 @@ def _register_ui():
     class JWE3_OT_bake_layers(bpy.types.Operator, ExportHelper):
         """Bake the largest layered LOD0 body from an extracted species folder in background Blender"""
         bl_idname = "jwe3.bake_layers"
-        bl_label = "Bake Layer Normal"
+        bl_label = "Bake Layer Maps"
         filename_ext = ".png"
         filter_glob: bpy.props.StringProperty(default="*.png", options={'HIDDEN'})
         check_existing: bpy.props.BoolProperty(default=False, options={'HIDDEN'})
@@ -1534,12 +1596,18 @@ def _register_ui():
             ("DETAIL", "Layers only", "Relief on the untextured body")])
         convention: bpy.props.EnumProperty(name="Normal format", items=[
             ("GL", "OpenGL (+Y)", "Use in Blender"), ("DX", "DirectX (-Y)", "Invert green")])
+        colour: bpy.props.BoolProperty(name="Colour and roughness", default=True,
+            description="Also save _BaseColor and _Roughness for Substance Painter, and _LayerColor "
+                        "and _LayerData for the live material")
+        use_skin: bpy.props.BoolProperty(name="Use the loaded skin", default=True,
+            description="Colour the base colour map with the skin and pattern shown on the selected "
+                        "body. Off: base texture and layers only, as the game has them before the skin")
         all_squares: bpy.props.BoolProperty(name="Separate map per UV square (UDIM)", default=False,
             description="Off: one map that both sides share, for painting in Substance Painter. "
                         "On: name.1001.png, name.1002.png and so on, so each side keeps the exact "
                         "scales it has in game")
         use_result: bpy.props.BoolProperty(name="Use in the live material", default=True,
-            description="Show the finished map on the selected body. Needs base + layers, OpenGL "
+            description="Show the finished maps on the selected body. Needs base + layers, OpenGL "
                         "and a single shared map")
         _timer = None
         _process = None
@@ -1576,6 +1644,17 @@ def _register_ui():
                 command.append("--all-squares")
             # The user may select something else while the bake runs.
             obj = context.active_object
+            skin = []
+            if self.colour:
+                command.append("--colour")
+                if self.use_skin and obj is not None and obj.type == "MESH":
+                    try:
+                        skin = skin_arguments(obj.active_material, folder)
+                    except FileNotFoundError as exc:
+                        self.report({'ERROR'}, str(exc))
+                        return {'CANCELLED'}
+            command += skin
+            self._skin = skin[1] if skin[:1] == ["--skin"] else ""
             single = self.mode == "ALL" and self.convention == "GL" and not self.all_squares
             self._target = obj.name if self.use_result and single and obj is not None else None
             self._output = output
@@ -1623,6 +1702,8 @@ def _register_ui():
             elif self._target:
                 prefix = result[len("BAKED "):].split(" | ")[0]
                 applied, message = use_baked_normal(self._target, self._output, prefix)
+                if applied:
+                    bpy.data.objects[self._target]["jwe3_baked_skin"] = self._skin
                 result += " | " + message
             context.scene.jwe3_last_report = result
             self.report({'INFO'} if ok else {'ERROR'}, result)
@@ -1632,9 +1713,9 @@ def _register_ui():
     _ui_classes.append(JWE3_OT_bake_layers)
 
     class JWE3_OT_use_baked_normal(bpy.types.Operator, ImportHelper):
-        """Show a baked OpenGL normal map on the selected body in place of the live layer relief"""
+        """Show a baked OpenGL normal map on the selected body, with the colour maps saved beside it"""
         bl_idname = "jwe3.use_baked_normal"
-        bl_label = "Use Baked Normal"
+        bl_label = "Use Baked Maps"
         bl_options = {'REGISTER', 'UNDO'}
         filename_ext = ".png"
         filter_glob: bpy.props.StringProperty(default="*.png", options={'HIDDEN'})
@@ -1648,14 +1729,16 @@ def _register_ui():
         def execute(self, context):
             obj = context.active_object
             ok, message = use_baked_normal(obj.name, self.filepath, obj.active_material["jwe3_mask_prefix"])
+            if ok and "jwe3_baked_skin" in obj:
+                del obj["jwe3_baked_skin"]       # a file does not say which skin it was baked for
             context.scene.jwe3_last_report = message
             self.report({'INFO'} if ok else {'ERROR'}, message)
             return {'FINISHED'} if ok else {'CANCELLED'}
 
     class JWE3_OT_clear_baked_normal(bpy.types.Operator):
-        """Go back to the live layer relief"""
+        """Go back to the live layer relief and colours"""
         bl_idname = "jwe3.clear_baked_normal"
-        bl_label = "Use Layer Relief"
+        bl_label = "Use Live Layers"
         bl_options = {'REGISTER', 'UNDO'}
 
         @classmethod
@@ -1664,7 +1747,7 @@ def _register_ui():
 
         def execute(self, context):
             clear_baked_normal(context.active_object.name)
-            context.scene.jwe3_last_report = "%s uses the live layer relief" % context.active_object.name
+            context.scene.jwe3_last_report = "%s uses the live layers" % context.active_object.name
             return {'FINISHED'}
 
     for cls in (JWE3_OT_use_baked_normal, JWE3_OT_clear_baked_normal):

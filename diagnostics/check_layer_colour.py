@@ -1,0 +1,77 @@
+"""Swatch colours must be read as sRGB, in the baker's OSL stack as in the live BOX stack.
+
+Run: blender -b --factory-startup --disable-autoexec --python-exit-code 1 -P diagnostics/check_layer_colour.py
+
+The OSL stack used the raw bytes of the diffuse and remap textures as linear values. On
+Deinosuchus capture 24480 the finished colour came out about 14/255 too bright. One flat layer
+on a plane shows the same error without any game files.
+"""
+import sys
+import tempfile
+from pathlib import Path
+
+import bpy
+import numpy as np
+
+root = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(root), str(root / 'vendor')]
+import blender_layer_nodes as nodes
+
+BYTE = 188                                     # 0.5029 once decoded, 0.7373 if read raw
+EXPECTED = ((BYTE / 255 + .055) / 1.055) ** 2.4
+
+
+def flat(path, width, height, value):
+    image = bpy.data.images.new(path.stem, width, height)
+    image.colorspace_settings.name = 'Non-Color'
+    image.pixels.foreach_set(np.tile(np.float32([value] * 3 + [1]), width * height))
+    image.filepath_raw, image.file_format = str(path), 'PNG'
+    image.save()
+    return str(path)
+
+
+def measure(backend, remap, folder):
+    paths = {'pDiffuseTexture': flat(folder / f'd{backend}{remap}.png', 8, 8, BYTE / 255)}
+    if remap:
+        paths['pRemapTexture'] = flat(folder / f'r{backend}{remap}.png', 32, 16, BYTE / 255)
+    flat(folder / 'test.playered_blendweights_[00]_R.png', 8, 8, 1.)
+    nodes._slice_path = lambda layer, slot, suffix='': paths.get(slot)
+    layer = {'layer_no': 1, 'swatch': 'Test', 'used': True, 'blend_texture': 0, 'blend_channel': 'R',
+             'slices': {}, 'params': {'pRemapLutIndex': [3. if remap else -1.]}}
+    mat = nodes.build([layer], str(folder), 'test', mat_name=f'Test{backend}{remap}',
+                      layer_backend=backend)
+    tree = mat.node_tree
+    emission = tree.nodes.new('ShaderNodeEmission')
+    output = next(n for n in tree.nodes if n.type == 'OUTPUT_MATERIAL')
+    tree.links.new(tree.nodes[mat['jwe3_last_layer']].outputs['Albedo'], emission.inputs['Color'])
+    tree.links.new(emission.outputs[0], output.inputs['Surface'])
+    target = tree.nodes.new('ShaderNodeTexImage')
+    target.image = bpy.data.images.new('target', 8, 8, float_buffer=True, is_data=True)
+    tree.nodes.active = target
+    plane.data.materials.clear()
+    plane.data.materials.append(mat)
+    bpy.ops.object.bake(type='EMIT')
+    pixels = np.empty(8 * 8 * 4, dtype='f')
+    target.image.pixels.foreach_get(pixels)
+    return float(pixels.reshape(8, 8, 4)[2:6, 2:6, :3].mean())
+
+
+scene = bpy.context.scene
+scene.render.engine = 'CYCLES'
+scene.cycles.device = 'CPU'
+scene.cycles.shading_system = True
+scene.cycles.samples = 1
+bpy.ops.object.select_all(action='DESELECT')
+bpy.ops.mesh.primitive_plane_add()
+plane = bpy.context.object
+plane.data.uv_layers[0].name = 'UV0'
+wrong = []
+with tempfile.TemporaryDirectory() as temp:
+    for backend in ('BOX', 'OSL'):
+        for remap in (False, True):
+            got = measure(backend, remap, Path(temp))
+            print(f"{backend} remap={remap}: {got:.4f}, expected {EXPECTED:.4f}")
+            if abs(got - EXPECTED) > .004:
+                wrong.append(f"{backend} remap={remap}")
+assert not wrong, "layer colour is not decoded from sRGB: " + ", ".join(wrong)
+print("check_layer_colour ok")

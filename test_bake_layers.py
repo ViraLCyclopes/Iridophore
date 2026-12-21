@@ -1,10 +1,14 @@
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
 import numpy as np
 
-from bake_layers import publish, square_paths, uv_squares, validate_uv0
+from bake_layers import linear_to_srgb, map_paths, publish, square_paths, uv_squares, validate_uv0
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "vendor"))
+from skin_layers import apply_skin, changed_layers
 
 TRI = np.array([[0., 0.], [1., 0.], [0., 1.]])
 
@@ -56,6 +60,76 @@ class SquarePathTests(unittest.TestCase):
     def test_picking_an_earlier_square_does_not_stack_numbers(self):
         self.assertEqual(square_paths(Path("a/Rex.1002.png"), [0, 1]),
                          {0: Path("a/Rex.1001.png"), 1: Path("a/Rex.1002.png")})
+
+
+class MapPathTests(unittest.TestCase):
+    def names(self, name):
+        return [path.name for path in map_paths(Path("a") / name).values()]
+
+    def test_colour_maps_sit_beside_the_normal(self):
+        self.assertEqual(map_paths(Path("a/Rex 1.3.3.png")),
+                         {"base": Path("a/Rex 1.3.3_BaseColor.png"),
+                          "rough": Path("a/Rex 1.3.3_Roughness.png"),
+                          "layer": Path("a/Rex 1.3.3_LayerColor.png"),
+                          "data": Path("a/Rex 1.3.3_LayerData.exr")})
+
+    def test_the_word_normal_is_not_repeated_in_colour_names(self):
+        self.assertEqual(self.names("Rex_layer_normal.png")[0], "Rex_layer_BaseColor.png")
+        self.assertEqual(self.names("Abnormal.png")[0], "Abnormal_BaseColor.png")
+
+    def test_square_number_stays_last(self):
+        # Blender and Painter both need name.1002.png.
+        self.assertEqual(self.names("Rex.1002.png")[0], "Rex_BaseColor.1002.png")
+
+
+class ColourEncodingTests(unittest.TestCase):
+    def test_srgb_curve(self):
+        got = linear_to_srgb(np.array([-1., 0., .002, .2140411, 1., 2.]))
+        np.testing.assert_allclose(got, [0., 0., .02584, .5, 1., 1.], atol=1e-5)
+
+
+def layer(number, **params):
+    defaults = {"pRemapLutIndex": [3.], "pDiffuseSaturation": [1.], "pDiffuseContrast": [.5],
+                "pGlobalColouringWeight": [1.], "pUVTile": [9., 4.]}
+    return {"layer_no": number, "params": {**defaults, **params}}
+
+
+class SkinLayerTests(unittest.TestCase):
+    """A skin can replace four colour settings of each layer (shader 0300 %2004-%2151)."""
+
+    def test_enabled_settings_replace_the_layer_values(self):
+        layers = [layer(1), layer(13)]
+        skin = {"u_enableRemapIndex13": [1.], "u_remapIndex13": [-1.],
+                "u_enableBaseColourSaturation13": [1.], "u_baseColourSaturation13": [.25],
+                "u_enableBaseColourContrast13": [1.], "u_baseColourContrast13": [.75],
+                "u_enableGlobalColourWeight13": [1.], "u_globalColourWeight13": [0.]}
+        first, last = apply_skin(layers, skin)
+        self.assertEqual(first["params"], layers[0]["params"])
+        self.assertEqual(last["params"], {"pRemapLutIndex": [-1.], "pDiffuseSaturation": [.25],
+                                          "pDiffuseContrast": [.75], "pGlobalColouringWeight": [0.],
+                                          "pUVTile": [9., 4.]})
+
+    def test_disabled_settings_are_ignored(self):
+        skin = {"u_enableRemapIndex1": [0.], "u_remapIndex1": [7.], "u_baseColourContrast1": [0.]}
+        self.assertEqual(apply_skin([layer(1)], skin), [layer(1)])
+
+    def test_the_original_layers_are_left_alone(self):
+        layers = [layer(1)]
+        apply_skin(layers, {"u_enableRemapIndex1": [1.], "u_remapIndex1": [7.]})
+        self.assertEqual(layers, [layer(1)])
+
+    def test_a_layer_without_settings_stays_empty(self):
+        empty = {"layer_no": 1, "params": {}}
+        self.assertEqual(apply_skin([empty], {"u_enableRemapIndex1": [1.], "u_remapIndex1": [7.]}),
+                         [empty])
+
+    def test_changed_layers_compares_two_skins(self):
+        layers = [layer(1), layer(2)]
+        plain = {}
+        other = {"u_enableBaseColourContrast2": [1.], "u_baseColourContrast2": [.9]}
+        same = {"u_enableBaseColourContrast2": [1.], "u_baseColourContrast2": [.5]}
+        self.assertEqual(changed_layers(layers, plain, other), [2])
+        self.assertEqual(changed_layers(layers, plain, same), [])
 
 
 class PublishTests(unittest.TestCase):
