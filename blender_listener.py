@@ -406,11 +406,9 @@ def baked_skin_warning(obj, fgm_path):
     mat = obj.active_material
     if baked is None or mat is None or "jwe3_live_layer" not in mat or baked and not os.path.isfile(baked):
         return ""
-    if not os.path.isfile(mat.get("jwe3_layers_json", "")):       # built before 1.6.0
-        return ""
+    import blender_layer_nodes
     import skin_layers
-    with open(mat["jwe3_layers_json"], encoding="utf-8") as fh:
-        layers = [layer for layer in json.load(fh)["layers"] if layer["used"]]
+    layers = [layer for _, layer in blender_layer_nodes.live_layers(mat)]
     changed = skin_layers.changed_layers(layers, skin_layers.read_skin(baked) if baked else {},
                                          skin_layers.read_skin(fgm_path))
     if not changed:

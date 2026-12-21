@@ -34,10 +34,12 @@ logging.disable(logging.WARNING)
 
 # Add package directory to path so jwe3_config and variant_model resolve
 HERE = os.path.dirname(os.path.abspath(__file__))
-if HERE not in sys.path:
-    sys.path.insert(0, HERE)
+for _p in (HERE, os.path.join(HERE, "vendor")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import jwe3_config as cfg
+import skin_layers
 from variant_model import VariantModel
 
 # Resolve cobra-tools path via config / environment / auto-detection
@@ -263,6 +265,7 @@ def load_fgm(path: str) -> VariantModel:
 
     if FUR_TINT_ATTR in name_to_idx:
         model.furTint = list(vals[name_to_idx[FUR_TINT_ATTR]].value)
+    model.layerSettings = skin_layers.read_skin(path)
 
     return model
 

@@ -21,6 +21,7 @@ tools = str(jwe3_config.get('cobra_tools', required=True))
 os.environ['JWE3_COBRA_TOOLS'] = tools
 sys.path.insert(0, tools)
 import bake_layers
+import blender_layer_nodes as nodes
 import blender_listener as live
 from fgm_io import load_fgm
 from generated.formats.ms2 import Ms2File
@@ -80,9 +81,10 @@ with tempfile.TemporaryDirectory() as temp:
     assert live.baked_skin_warning(obj, skin) == '', "this skin keeps the layers' own settings"
     assert 'layer 6' in live.baked_skin_warning(obj, str(changed)), "maps baked without a skin"
     obj['jwe3_baked_skin'] = skin
-    record = obj.active_material.pop('jwe3_layers_json')
+    records = [(tree, tree.pop('jwe3_layer')) for tree, _ in nodes.live_layers(obj.active_material)]
     assert live.baked_skin_warning(obj, str(changed)) == '', "a material from an older version has no record"
-    obj.active_material['jwe3_layers_json'] = record
+    for tree, record in records:
+        tree['jwe3_layer'] = record
 
 name = sources()
 assert name != stack, "colour maps beside the normal must be used"

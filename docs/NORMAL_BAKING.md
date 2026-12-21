@@ -18,15 +18,15 @@ Turn on **Separate map per UV square (UDIM)** only when both sides must match th
 | File | Holds | Load as |
 |---|---|---|
 | `name_BaseColor.png` | Final skin colour: base texture, layers, palette and pattern, without AO | sRGB |
-| `name_Roughness.png` | Final roughness | Non-Color |
+| `name_Roughness.png` | Final roughness: the layers on top of the body's own roughness map | Non-Color |
 | `name_LayerColor.png` | Layer colour before the base texture and palette | sRGB |
 | `name_LayerData.exr` | Layer height (R), palette weight (G), roughness (B) | Non-Color |
 
-Substance Painter needs the normal, `_BaseColor` and `_Roughness`. The `_Layer` maps are for the live material, which adds the base texture, palette and pattern itself, so you can still switch skins. If the normal's name ends in "normal", the other names leave that word out. **Layers only** changes the normal map alone.
+Substance Painter needs the normal, `_BaseColor` and `_Roughness`. These are finished maps, so do not add the body's own colour or roughness map again. The `_Layer` maps are for the live material, which adds the base texture, palette and pattern itself, so you can still switch skins. If the normal's name ends in "normal", the other names leave that word out. **Layers only** changes the normal map alone.
 
 **Use the loaded skin** colours `_BaseColor` with the skin and pattern shown on the selected body. It reads the saved files, so save your edits in the Variant Editor first. With it off, with nothing loaded, or with a different dinosaur selected, the map holds the base texture and layers only. The result line names the skin. "Palette not measured" there means the game's gradient for that seed is unknown, so the skin's tint is missing from `_BaseColor`.
 
-A skin can also replace a layer's colour settings: 114 of 283 body skins do, for example every Herrerasaurus skin. The bake applies them. The live layers do not, and the `_Layer` maps are right only for skins that share those settings. Loading another skin gives a warning when they differ.
+A skin can also replace a layer's colour settings: 114 of 283 body skins do, for example every Herrerasaurus skin. The bake and the live layers both apply them. The `_Layer` maps hold one skin's settings, so loading a skin with different ones gives a warning.
 
 On Deinosuchus capture 24480 (skin 0, pattern 0) the baked colour had a median error of 1.8 out of 255 and no colour cast. The live layers had 5.1. Roughness had a median error of 0.015. On the side that shares its map (25643) these were 3.8 and 0.032. No capture has checked a skin that replaces layer settings.
 
@@ -41,6 +41,8 @@ The base normal texture is weaker than the game on its own, because the scale la
 ## Accuracy and limits
 
 The worker uses Cycles CPU with OSL. Normals are 16-bit PNG, colour and roughness 8-bit PNG, layer data 16-bit float EXR. It loads the largest layered LOD0 part from disk. Changes made only in the open scene are excluded. Lighting, pose and species viewer presets have no effect.
+
+Version 1.6.1 fixes thin dark lines in the colour and roughness maps where a layer's texture repeats, so bake those maps again. Normal maps never had them. It also takes 16 samples per pixel at 2K and 4 at 4K, because fine scratches broke into dots at 2K. Colour and roughness maps now take about two minutes at either size. The live layers now follow the skin's own layer settings, and the editor's **Layer colour weights** sliders update Blender. `diagnostics/check_layer_colour.py` and `diagnostics/check_skin_layers.py` cover this.
 
 Version 1.6.0 adds the colour and roughness maps. Normal maps made with 1.3.3 or later do not need rebaking. `diagnostics/check_layer_colour.py` and `diagnostics/check_baked_layers.py` cover the new maps.
 

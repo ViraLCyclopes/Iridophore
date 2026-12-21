@@ -42,6 +42,16 @@ FLAT_GRAD = dict(gradOffset=[255, 255, 255], gradAmplitude=[0, 0, 0],
                  gradFreq=[0, 0, 0], gradPhase=[0, 0, 0])
 
 
+def layer_settings(model):
+    """The skin's per-layer settings as a save would write them: the file's, with the edits on top."""
+    out = dict(model.layerSettings)
+    for name, values in (("u_globalColourWeight", model.layerColourWeights),
+                         ("u_baseColourSaturation", model.layerSaturation),
+                         ("u_baseColourContrast", model.layerContrast)):
+        out.update((f"{name}{number}", [float(value)]) for number, value in enumerate(values, 1))
+    return out
+
+
 def model_to_block(model, species="Preview", sex=None, variant=0):
     """Assemble the palette block `blender_palette_nodes.apply_to` expects, from a VariantModel.
 
@@ -101,6 +111,7 @@ def model_to_block(model, species="Preview", sex=None, variant=0):
         # brightness, saturation and keyTolerance all differ too (v02 3.5/0.131/0.06 vs
         # v04 1.8/0.297/0.15). That claim came from comparing the layer arrays alone.
         "furTint": [float(c) for c in getattr(model, "furTint", (1.0, 1.0, 1.0))],
+        "layerSettings": layer_settings(model),
         "gradientEnabled": row is not None,
         "coeffExact": bool(exact),
         # measured / reconstructed / missing / invalid / conflict -- see coeff_store.lookup. The

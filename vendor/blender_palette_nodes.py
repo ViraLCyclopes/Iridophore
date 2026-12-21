@@ -269,6 +269,9 @@ def apply_to(mat, block, colour_weight=None):
     src = nt.nodes.get(mat.get("jwe3_albedo_node", ""))
     if last is None or src is None:
         raise ValueError("build the material with blender_layer_nodes.build first")
+    if "layerSettings" in block:
+        import blender_layer_nodes
+        blender_layer_nodes.use_skin_layers(mat, block["layerSettings"])
 
     # The grade takes the albedo AFTER the layers have overlaid the base diffuse (%2588), not the
     # raw layer accumulator. Splice in where that overlay's output currently goes -- which is the

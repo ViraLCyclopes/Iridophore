@@ -48,6 +48,7 @@ except Exception as _import_err:
     fgm_io = None
     _FGM_IMPORT_ERROR = str(_import_err)
 
+import skin_layers                              # noqa: E402
 import theme                                    # noqa: E402
 from editor_ui import VariantEditorWindow       # noqa: E402
 from preview_bridge import PreviewBridge        # noqa: E402
@@ -188,7 +189,9 @@ class EditorController:
         if not self._may_replace(self.window.scroll):
             return None
         self.template_path = template_path
-        self.window.load_model(VariantModel.template(), None)
+        model = VariantModel.template()
+        model.layerSettings = skin_layers.read_skin(template_path)     # hidden, so Save As keeps them
+        self.window.load_model(model, None)
         species, _sex = fgm_io.species_sex_from_filename(template_path)
         self.select_species(species)
         self.window.statusBar().showMessage(

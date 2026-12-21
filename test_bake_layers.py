@@ -5,7 +5,7 @@ import unittest
 
 import numpy as np
 
-from bake_layers import linear_to_srgb, map_paths, publish, square_paths, uv_squares, validate_uv0
+from bake_layers import colour_samples, linear_to_srgb, map_paths, publish, square_paths, uv_squares, validate_uv0
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "vendor"))
 from skin_layers import apply_skin, changed_layers
@@ -92,6 +92,12 @@ def layer(number, **params):
     defaults = {"pRemapLutIndex": [3.], "pDiffuseSaturation": [1.], "pDiffuseContrast": [.5],
                 "pGlobalColouringWeight": [1.], "pUVTile": [9., 4.]}
     return {"layer_no": number, "params": {**defaults, **params}}
+
+
+class ColourSampleTests(unittest.TestCase):
+    def test_small_maps_take_more_samples_per_pixel(self):
+        """Swatches repeat up to 20 times, about 10000 texels across a map. One sample skips most."""
+        self.assertEqual([colour_samples(size) for size in (256, 2048, 4096, 8192)], [16, 16, 4, 1])
 
 
 class SkinLayerTests(unittest.TestCase):

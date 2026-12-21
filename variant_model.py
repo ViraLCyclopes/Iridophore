@@ -66,6 +66,9 @@ class VariantModel:
     layerSaturation: list = field(default_factory=lambda: [1.0] * 16)
     layerContrast: list = field(default_factory=lambda: [1.0] * 16)
     furTint: list = field(default_factory=lambda: [1.0, 1.0, 1.0])
+    # The file's per-layer settings (`skin_layers.read_skin`), enable flags and remap rows included.
+    # The editor shows no control for those two, and a save copies them from the source file.
+    layerSettings: dict = field(default_factory=dict)
 
     @classmethod
     def template(cls) -> 'VariantModel':
@@ -129,6 +132,7 @@ class VariantModel:
             layerContrast=list(d['layerContrast']),
             # tolerated as missing: presets and .json saved before furTint existed
             furTint=list(d.get('furTint', [1.0, 1.0, 1.0])),
+            layerSettings=dict(d.get('layerSettings', {})),
         )
 
     def to_json(self, path: str) -> None:

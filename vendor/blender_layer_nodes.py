@@ -61,6 +61,7 @@ import bpy
 HERE = os.path.dirname(os.path.abspath(__file__))
 import _paths  # noqa: E402  (vendored: replaces a hard-coded absolute path that only ever
                # resolved on one machine -- the Swatch Library now comes from the shared config)
+import skin_layers  # noqa: E402
 import part_manifest  # noqa: E402  (fgm_slots / texture_files -- name-driven texture resolution)
 
 
@@ -719,6 +720,29 @@ float atlas_height(string filename, float su, float tv, float lod)
     if (lo == lod) return a;
     return mix(a, atlas_level(filename, su, tv, lo+1.0), lod-lo);
 }
+
+// OSL blends with black past the image edge, and ignores "wrap" for these files.
+color repeat_sample(string filename, float su, float tv)
+{
+    // 512-square swatches. Explicitly interpolate across the last and first
+    // texel centres when the bilinear footprint straddles a tile boundary.
+    float edge = 0.5 / 512.0;
+    float u0 = wrap01(su), v0 = png_v(wrap01(tv));
+    float u1 = clamp(u0, edge, 1.0-edge);
+    float v1 = clamp(v0, edge, 1.0-edge);
+    float wu = abs(u0-u1)*512.0, wv = abs(v0-v1)*512.0;
+    color row = texture(filename, u1, v1, "width", 0.0,
+                        "missingcolor", color(1.0, 0.0, 1.0));
+    if (wu > 0.0)
+        row = mix(row, texture(filename, 1.0-u1, v1, "width", 0.0), wu);
+    if (wv > 0.0) {
+        color other = texture(filename, u1, 1.0-v1, "width", 0.0);
+        if (wu > 0.0)
+            other = mix(other, texture(filename, 1.0-u1, 1.0-v1, "width", 0.0), wu);
+        row = mix(row, other, wv);
+    }
+    return row;
+}
 '''
 
 
@@ -837,12 +861,6 @@ def _osl_layer_stack_source(layer_entries, shader_name):
     omits OSL string parameters from Script-node sockets.
     """
     out = [_osl_coordinates(), r'''
-
-color repeat_sample(string filename, float su, float tv)
-{
-    return texture(filename, wrap01(su), png_v(wrap01(tv)), "width", 0.70710678,
-                   "missingcolor", color(1.0, 0.0, 1.0));
-}
 
 color projected_sample(string filename, vector q, vector weights,
                        float offset_u, float offset_v, float tile_u, float tile_v,
@@ -1082,27 +1100,6 @@ def _osl_height_normal_source(layer_entries, shader_name, screen_slopes=False):
     derivative program small enough while preserving the exact layer height/blend order.
     """
     out = [_osl_coordinates(), r'''
-
-color repeat_sample(string filename, float su, float tv)
-{
-    // 512-square swatches. Explicitly interpolate across the last and first
-    // texel centres when the bilinear footprint straddles a tile boundary.
-    float edge = 0.5 / 512.0;
-    float u0 = wrap01(su), v0 = png_v(wrap01(tv));
-    float u1 = clamp(u0, edge, 1.0-edge);
-    float v1 = clamp(v0, edge, 1.0-edge);
-    float wu = abs(u0-u1)*512.0, wv = abs(v0-v1)*512.0;
-    color row = texture(filename, u1, v1, "width", 0.0, "missingcolor", color(0.0));
-    if (wu > 0.0)
-        row = mix(row, texture(filename, 1.0-u1, v1, "width", 0.0), wu);
-    if (wv > 0.0) {
-        color other = texture(filename, u1, 1.0-v1, "width", 0.0);
-        if (wu > 0.0)
-            other = mix(other, texture(filename, 1.0-u1, 1.0-v1, "width", 0.0), wu);
-        row = mix(row, other, wv);
-    }
-    return row;
-}
 
 void height_sample(string filename, float su, float tv, float lod,
                    output float h, output float du, output float dv)
@@ -1606,10 +1603,12 @@ def layer_group(L, mask_path, name, projection_position_scale=DEFAULT_PROJECTION
     dp = _slice_path(L, "pDiffuseTexture")
     sn = g.nodes.new("ShaderNodeGroup")
     sn.node_tree = _shared(satcon_group)
+    sn.name = "JWE3 Layer Colour"
     sn.location = (200, 150)
     if dp:
         dimage = _img(dp, noncolor=False)
         dtex = g.nodes.new("ShaderNodeTexImage")
+        dtex.name = "JWE3 Layer Diffuse"
         dtex.image = dimage
         dtex.extension = "REPEAT"
         dtex.location = (-450, 150)
@@ -1617,13 +1616,8 @@ def layer_group(L, mask_path, name, projection_position_scale=DEFAULT_PROJECTION
             dtex.projection = "BOX"
             dtex.projection_blend = PROJECTION_BLEND
         g.links.new(luv, dtex.inputs["Vector"])
-        dcolour = dtex.outputs["Color"]
-        col = _remap(g, m, dcolour, L)
-        g.links.new(col, sn.inputs["Color"])
     else:
         sn.inputs["Color"].default_value = (0.5, 0.5, 0.5, 1.0)   # %2102-%2104 fallback
-    sn.inputs["Saturation"].default_value = p.get("pDiffuseSaturation", [1.0])[0]
-    sn.inputs["Contrast"].default_value = p.get("pDiffuseContrast", [1.0])[0]
     amix = g.nodes.new("ShaderNodeMix")
     amix.data_type = "RGBA"
     amix.location = (550, 150)
@@ -1673,16 +1667,46 @@ def layer_group(L, mask_path, name, projection_position_scale=DEFAULT_PROJECTION
     # layer blocks pulled from RenderDoc captures across two species -- see
     # `hunt_colour_weight.py` and `layer_chain.swatch_colour_weights`.
     wmix = g.nodes.new("ShaderNodeMix")
+    wmix.name = "JWE3 Layer Weight"
     wmix.data_type = "FLOAT"
     g.links.new(_smoothstep(m, blend), wmix.inputs["Factor"])
     g.links.new(gin.outputs["PrevWeight"], wmix.inputs[2])
-    wmix.inputs[3].default_value = (abs(L.get("swatch_colour_weight", 1.0))
-                                    * p.get("pGlobalColouringWeight", [1.0])[0])
     g.links.new(wmix.outputs[0], gout.inputs["Weight"])
+    _set_layer_colours(g, L)
+    g["jwe3_layer"] = json.dumps(L)          # its own settings, for `use_skin_layers`
     return layout(g)
 
 
-def _remap(g, m, colour, L):
+def _set_layer_colours(g, L):
+    """Set the four settings a skin can replace: remap row, saturation, contrast, palette weight."""
+    p = L["params"]
+    satcon, weight = g.nodes["JWE3 Layer Colour"], g.nodes["JWE3 Layer Weight"]
+    diffuse = g.nodes.get("JWE3 Layer Diffuse")
+    if diffuse:
+        g.links.new(_remap(g, diffuse.outputs["Color"], L), satcon.inputs["Color"])
+    satcon.inputs["Saturation"].default_value = p.get("pDiffuseSaturation", [1.0])[0]
+    satcon.inputs["Contrast"].default_value = p.get("pDiffuseContrast", [1.0])[0]
+    weight.inputs[3].default_value = (abs(L.get("swatch_colour_weight", 1.0))
+                                      * p.get("pGlobalColouringWeight", [1.0])[0])
+
+
+def live_layers(mat):
+    """[(node group, layer)] for each live BOX layer, with the layer FGM's own settings."""
+    trees = [n.node_tree for n in mat.node_tree.nodes if n.type == "GROUP" and n.node_tree]
+    return [(tree, json.loads(tree["jwe3_layer"])) for tree in trees if "jwe3_layer" in tree]
+
+
+def use_skin_layers(mat, skin):
+    """Give the live layers a skin's colour settings, and their own where the skin has none.
+
+    `skin` is `skin_layers.read_skin`'s dict. The groups change in place, and fur and fins share
+    them, so those follow. An OSL stack has its settings compiled in and stays as it was built.
+    """
+    for tree, layer in live_layers(mat):
+        _set_layer_colours(tree, skin_layers.apply_skin([layer], skin)[0])
+
+
+def _remap(g, colour, L):
     """The per-layer remap LUT -- where nearly all of a dinosaur's colour actually comes from.
 
     The swatch diffuse slices are almost greyscale. %2003-%2017 turn one into colour by using its
@@ -1707,13 +1731,20 @@ def _remap(g, m, colour, L):
     rp = _slice_path(L, "pRemapTexture")
     if idx < 0 or rp is None:
         return colour
+    row = 1.0 - (idx * 0.0625 + 0.03125)      # V flip, see above
+    if "JWE3 Remap" in g.nodes:               # an earlier skin already used the LUT
+        g.nodes["JWE3 Remap Row"].inputs["Y"].default_value = row
+        return g.nodes["JWE3 Remap"].outputs["Color"]
+    m = _mk(g)
     lum = m("DOT_PRODUCT", colour, LUMA, kind="ShaderNodeVectorMath").node.outputs["Value"]
     u = m("MULTIPLY_ADD", lum, 0.96875, 0.015625)
     uvn = g.nodes.new("ShaderNodeCombineXYZ")
+    uvn.name = "JWE3 Remap Row"
     uvn.location = (-150, 150)
     g.links.new(u, uvn.inputs["X"])
-    uvn.inputs["Y"].default_value = 1.0 - (idx * 0.0625 + 0.03125)      # V flip, see above
+    uvn.inputs["Y"].default_value = row
     rtex = g.nodes.new("ShaderNodeTexImage")
+    rtex.name = "JWE3 Remap"
     rtex.image = _img(rp, noncolor=False)
     rtex.extension = "EXTEND"       # a 32x16 LUT must clamp, never wrap
     rtex.location = (0, 150)
@@ -2263,9 +2294,7 @@ def build_from_json(json_path, mask_dir, mask_prefix, **kw):
     d = json.load(open(json_path))
     kw.setdefault("fgm_path", find_base_fgm(mask_dir, mask_prefix))
     kw.setdefault("mat_name", f"JWE3_{d['species']}_{d['sex']}")
-    mat = build(d["layers"], mask_dir, mask_prefix, **kw)
-    mat["jwe3_layers_json"] = str(json_path)
-    return mat
+    return build(d["layers"], mask_dir, mask_prefix, **kw)
 
 
 def selftest():

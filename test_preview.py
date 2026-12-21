@@ -43,6 +43,48 @@ class Scratch(unittest.TestCase):
         jwe3_config.set_textures_dir(folder)
 
 
+@need(VARIANT_A)
+class SkinLayerSettings(unittest.TestCase):
+    """Blender must get the layer settings the saved file would give the game."""
+
+    def setUp(self):
+        import fgm_io
+        self.model = fgm_io.load_fgm(VARIANT_A)
+
+    def test_block_carries_the_files_settings(self):
+        import skin_layers
+        from preview_bridge import model_to_block
+        sent = model_to_block(self.model)["layerSettings"]
+        saved = skin_layers.read_skin(VARIANT_A)
+        self.assertEqual(len(saved), 16 * 8)
+        self.assertEqual(set(sent), set(saved))
+        for name, value in saved.items():
+            self.assertAlmostEqual(sent[name][0], value[0], places=5, msg=name)
+
+    def test_unsaved_slider_edits_are_sent_and_survive_undo(self):
+        from preview_bridge import model_to_block
+        from variant_model import VariantModel
+        self.model.layerColourWeights[2] = .125
+        restored = VariantModel.from_dict(self.model.to_dict())
+        self.assertEqual(model_to_block(restored)["layerSettings"]["u_globalColourWeight3"], [.125])
+        self.assertEqual(restored.layerSettings, self.model.layerSettings)
+
+    def test_new_from_template_keeps_the_templates_hidden_settings(self):
+        """Save As copies the remap rows and enable flags from the template, so preview them too."""
+        qapp()
+        import skin_layers
+        import variant_editor
+        from editor_ui import VariantEditorWindow
+        window = VariantEditorWindow(bridge=None)
+        window.ask_unsaved = lambda *_a: "discard"
+        try:
+            variant_editor.EditorController(window, None).do_new(VARIANT_A)
+            self.assertEqual(window.model.layerSettings, skin_layers.read_skin(VARIANT_A))
+            self.assertEqual(window.model.layerColourWeights, [1.0] * 16)
+        finally:
+            window.close()
+
+
 class MaskResolution(Scratch):
     def test_configured_folder_only_answers_for_its_own_species(self):
         self.configure_textures(self.deino)

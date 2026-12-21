@@ -155,6 +155,11 @@ def map_paths(normal):
         ('layer', 'LayerColor', '.png'), ('data', 'LayerData', '.exr'))}
 
 
+def colour_samples(size):
+    """Samples per pixel for the colour maps. With too few, fine scratches break into dots."""
+    return min(16, max(1, (8192 // size) ** 2))
+
+
 def linear_to_srgb(values):
     values = np.clip(values, 0, 1)
     return np.where(values <= .0031308, values * 12.92, 1.055 * values ** (1 / 2.4) - .055)
@@ -281,7 +286,6 @@ def run(folder, path, size, detail, directx, all_squares=False, colour=False, sk
     scene.render.engine = 'CYCLES'
     scene.cycles.device = 'CPU'
     scene.cycles.shading_system = True
-    scene.cycles.samples = 1
     scene.cycles.use_denoising = False
     obj, uv = make_mesh(part.mesh, scene)
     squares = [0]
@@ -325,7 +329,8 @@ def run(folder, path, size, detail, directx, all_squares=False, colour=False, sk
     scene.view_settings.gamma = 1
     scene.render.dither_intensity = 0
 
-    def bake(kind, **options):
+    def bake(kind, samples, **options):
+        scene.cycles.samples = samples
         result = bpy.ops.object.bake(type=kind, uv_layer=uv, margin=round(12 * size / 4096),
                                      margin_type='EXTEND', use_selected_to_active=False,
                                      use_clear=True, **options)
@@ -356,7 +361,7 @@ def run(folder, path, size, detail, directx, all_squares=False, colour=False, sk
                 obj.data.update()
                 uv = layer.name
             tree.links.new(diffuse, surface)
-            pixels = bake('NORMAL', normal_space='TANGENT', normal_r='POS_X',
+            pixels = bake('NORMAL', 1, normal_space='TANGENT', normal_r='POS_X',
                           normal_g='NEG_Y' if directx else 'POS_Y', normal_b='POS_Z')
             if (np.mean(pixels[2::4] < .5) > .05
                     or np.ptp(pixels[0::4]) < .001 and np.ptp(pixels[1::4]) < .001):
@@ -365,7 +370,7 @@ def run(folder, path, size, detail, directx, all_squares=False, colour=False, sk
             for kind, socket in sockets.items():
                 tree.links.new(socket, emission.inputs['Color'])
                 tree.links.new(emission.outputs[0], surface)
-                pixels = bake('EMIT')
+                pixels = bake('EMIT', colour_samples(size))
                 if kind in ('base', 'layer'):
                     image.pixels.foreach_set(linear_to_srgb(pixels).astype('f'))
                 save(outputs[kind][square], 'BW' if kind == 'rough' else 'RGB',
