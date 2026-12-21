@@ -21,6 +21,7 @@ import os
 import numpy as np
 from PyQt5 import QtCore, QtGui, QtWidgets
 
+import document_state
 import patchwork
 import pattern_io
 import pattern_lut
@@ -223,8 +224,17 @@ class PatternTab(QtWidgets.QWidget):
         self._edited = set()             # (channel, slot) actually touched by the user
         self._loading = False
         self._rows = {}
+        #: () -> bool: may the current pattern be replaced? Set by the window to its unsaved-work
+        #: prompt. None (a bare tab, the selftest) means yes.
+        self.confirm_replace = None
         self._build()
         self._push()
+        # Undo must restore the edited-slot set and the raw originals too, or undoing past a save
+        # would copy the wrong floats back into untouched slots. Dirty compares what a save would
+        # WRITE (`restored_model`), so merely displaying a pattern never marks it modified.
+        self.doc = document_state.DocumentState(
+            "pattern", self._doc_state, self._doc_restore,
+            key_fn=lambda: self.restored_model().to_dict(), parent=self)
 
     # -- construction -----------------------------------------------------
     def _build(self):
@@ -367,6 +377,7 @@ class PatternTab(QtWidgets.QWidget):
         if self._loading:
             return
         self._pull()
+        self.doc.record("pattern edit")
         self.strip.set_model(self.model)
         self.note.setText("%d slot(s) edited" % len(self._edited) if self._edited else "")
         self.changed.emit()
@@ -381,7 +392,27 @@ class PatternTab(QtWidgets.QWidget):
         if path:
             self.load(path)
 
+    def _may_replace(self):
+        return self.confirm_replace is None or bool(self.confirm_replace())
+
+    def _doc_state(self):
+        return {"model": self.model.to_dict(),
+                "original": self._original.to_dict() if self._original is not None else None,
+                "edited": sorted([list(e) for e in self._edited])}
+
+    def _doc_restore(self, state):
+        self.model = PatternModel.from_dict(state["model"])
+        self._original = (PatternModel.from_dict(state["original"])
+                          if state["original"] is not None else None)
+        self._edited = {tuple(e) for e in state["edited"]}
+        self._push()
+        self.note.setText("%d slot(s) edited" % len(self._edited) if self._edited else "")
+        self.changed.emit()
+
     def load(self, path):
+        """Replace the pattern with `path`. Asks first if the current one has unsaved edits."""
+        if not self._may_replace():
+            return False
         try:
             model = pattern_io.load_pattern_fgm(path)
         except Exception as e:
@@ -395,12 +426,13 @@ class PatternTab(QtWidgets.QWidget):
         self.path_label.setText(os.path.basename(path))
         self.auto_find_patchwork_map(path)
         self._push()
+        self.doc.replaced()
         self.changed.emit()
         return True
 
     def save(self):
         if not self.path:
-            return self.save_as()
+            return self._save_to(None)          # explains why a blank pattern cannot be saved
         return self._save_to(self.path)
 
     def save_as(self):
@@ -411,14 +443,29 @@ class PatternTab(QtWidgets.QWidget):
         return self._save_to(path)
 
     def _save_to(self, path):
+        """Write to `path`, always BUILT FROM the loaded file -- also when `path` already exists.
+
+        Every attribute the tab does not edit comes from `self.path`. Building from the destination
+        instead (what saving onto an existing file used to do) mixed two patterns' hidden values.
+        """
+        if not self.path:
+            QtWidgets.QMessageBox.warning(
+                self, "Save pattern",
+                "Open a pattern .fgm first: a pattern file carries attributes this tab does not "
+                "edit, so a new one has to be built from an existing pattern.")
+            return False
         self._pull()
         out = self.restored_model()
         try:
-            pattern_io.save_pattern_fgm(out, path)
+            pattern_io.save_pattern_fgm(out, path, source=self.path)
         except Exception as e:
             QtWidgets.QMessageBox.warning(self, "Save pattern", "%s: %s" % (type(e).__name__, e))
             return False
+        # The file now holds `out`; it becomes the baseline untouched slots are restored from.
+        self._original = PatternModel.from_dict(out.to_dict())
+        self._edited.clear()
         self.path = path
+        self.doc.mark_saved()
         self.path_label.setText(os.path.basename(path))
         self.note.setText("saved %s" % os.path.basename(path))
         return True
@@ -441,6 +488,8 @@ class PatternTab(QtWidgets.QWidget):
         return out
 
     def clear(self):
+        if not self._may_replace():
+            return False
         self.model = PatternModel.template()
         self._original = None
         self._edited.clear()
@@ -450,7 +499,9 @@ class PatternTab(QtWidgets.QWidget):
         self.patchwork_map_path = None
         self.patchwork_label.setText("(none)")
         self._push()
+        self.doc.replaced()
         self.changed.emit()
+        return True
 
     # -- index map ---------------------------------------------------------
     def index_map_dialog(self):

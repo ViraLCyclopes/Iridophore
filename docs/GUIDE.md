@@ -171,12 +171,30 @@ Getting the FGM out and back in stay your own cobra-tools steps.
 Editing and saving work with or without Blender; the live preview is optional. Parameter meanings
 are in [`SLIDERS.md`](SLIDERS.md).
 
+**Saving.** `Ctrl+S` / `Ctrl+Shift+S` act on the active tab. Save As always builds from the file
+you opened, never from the file you are overwriting. Every save goes to a temporary file first, is
+reloaded and checked (your edits present, everything else unchanged), and only then replaces the
+target — a failed save leaves the old file and your unsaved edits exactly as they were.
+
+**Unsaved work.** A modified tab shows `*`. Open, New, pattern Clear, a followed Blender import and
+closing the window ask *Save / Discard / Cancel* for each tab with changes; Cancel (or a save that
+fails) stops the whole operation. Undo/redo is per tab; a slider drag is one step.
+
+**Preview target.** The box above the sliders shows the mesh, its species, where the masks and
+LayerJSON come from, and the skin. If the masks you point at belong to another species, Build
+refuses and says so, instead of painting the wrong masks. Edits only re-grade the material while
+the object named in the window is the one it was built on; change the object and press Build.
+
 ---
 
 ## 6. Harvesting palette seeds
 
-**Harvesting rewrites game OVLs.** Originals are backed up first and you can restore at any time; if
-the game misbehaves afterwards, Steam ▸ Properties ▸ Installed Files ▸ Verify integrity restores it.
+**Harvesting rewrites game OVLs.** A dinosaur OVL is a *family* — the `.ovl`, a hashed `.aux` and its
+`.ovs.*` streams — and an install treats it as one: every file is hashed and backed up, the edits
+are made on **staged copies** and re-read, and only verified families are deployed, with a journal
+recording each step. Restore puts back exactly what the sweep changed and **leaves alone anything
+changed since** (a game update, another mod), reporting it instead. If the game misbehaves, Steam ▸
+Properties ▸ Installed Files ▸ Verify integrity restores it.
 
 ### The guided way
 
@@ -189,26 +207,37 @@ shows your coverage, and whenever your game files are modified it shows a **red 
 one click away** — in every state, so you cannot lose track of it. It also warns if you try to close
 with the game still modified.
 
-Two refusals are built in, and neither can be overridden:
+Refusals are built in to the install itself, so the command line enforces them too:
 
-* **it will not install a sweep over an already-modified game** — doing so would back up the
-  *modified* files as if they were the originals and permanently destroy the restore path;
-* **it will not install while the game is running** — that fails halfway and leaves a partly
-  installed sweep.
+* **it will not install while an earlier sweep is still installed** (or was interrupted) — doing so
+  would back up *modified* files as if they were the originals and destroy the restore path;
+* **it will not install or restore while the game is running**;
+* **it will not deploy a file that changed after it was planned.**
+
+Jobs run in the background: output streams into the log, only one runs at a time, and **Cancel**
+stops a scan (nothing is committed, the captures stay pending) or an install (only *before* any game
+file is replaced — once deployment starts it finishes). A restore is never cancelled halfway.
 
 Any step is reachable directly from the **Go to** bar — the card only says what's recommended next.
 A disabled button explains itself in its tooltip.
 
-**Harvest one…** scans a single `.rdc` instead of the whole folder, which matters once you have
-gigabytes of old captures and only want the one you just took. It deliberately does *not* advance
-the "last harvested" marker, because a targeted scan doesn't establish that everything else has
-been read — so the full Harvest stays on offer.
+**Every capture has its own record.** Harvest scans the captures that are *pending* — never
+scanned, changed since, or whose scan failed or was cancelled — and skips completed ones. A capture
+you take while another scan runs stays pending. Captures scanned by an older scanner version,
+fingerprint table or sweep association are listed as *outdated*; their results are kept, and
+`python harvest_blocks.py --rescan` rescans them deliberately. Each capture's result is printed:
+how many coefficients were new, already held, disputed or ambiguous — and a capture that recovered
+nothing says so and why.
 
-**On first run, captures already sitting in your folder are treated as already harvested.** Anyone
-arriving from the command line has a full capture folder that has been scanned already; calling
-those "new" would send you straight to Harvest instead of walking you from the start. The log says
-how many were assumed done, and Harvest is always available if you want them re-scanned — merging
-is idempotent, so a redundant scan costs only time.
+**Harvest one…** scans a single `.rdc` and records a result for that capture only.
+
+**On first use, captures with no record are pending**, because nothing says they were scanned.
+If you used an older version of the tool, captures older than its "last harvested" marker are shown
+as outdated instead of being queued again.
+
+**Review conflicts** lists quarantined seeds with the evidence for each and checks the tables for
+contradictions nobody has flagged. Deciding a dispute is deliberate and needs a reason:
+`python ..\coeff_review.py --show SEED`, then `--resolve SEED --accept N[,N] --reason "why"`.
 
 Harvests are shareable: export yours and merge someone else's, which is much the fastest way to
 finish the remaining seeds.
@@ -218,17 +247,24 @@ finish the remaining seeds.
 The GUI runs these; they remain authoritative and work exactly as before.
 
 ```bat
-python gen_seedsweep_v2.py --selftest   # validate the plan, touch no game file
-python gen_seedsweep_v2.py              # build + install (backs up originals first)
-python spawn_list.py                    # what to spawn in-game
-                                        # ... capture with RenderDoc ...
-python harvest_blocks.py                # scan captures -> coefficients
-python audit_captures.py                # what a capture actually contained
-python restore_seedsweep_all.py --apply # put the game back
+python gen_seedsweep_v2.py --selftest        # validate the plan, touch no game file
+python gen_seedsweep_v2.py --plan-only       # every target and every file it would touch
+python gen_seedsweep_v2.py --seeds 0-255     # stage the next batch (as many as hosts allow)
+python gen_seedsweep_v2.py --with-females    # ...also each Male host's Female OVL, same run
+python spawn_list.py                         # what to spawn in-game
+                                             # ... capture with RenderDoc ...
+python harvest_blocks.py                     # scan pending captures -> your coefficient table
+python audit_captures.py                     # what a capture actually contained
+python restore_seedsweep_all.py --apply      # put the game back
 ```
 
-`restore_seedsweep_all.py` reads the sweep manifest in your config folder. That manifest is the only
-record of which OVLs were touched — do not delete it before restoring.
+The sweep journal (`sweep_journal.json` in your config folder's `harvesting\`) is the record of
+which files an install replaced and what they held. Do not delete it before restoring.
+
+`restore_seedsweep_all.py` restores the journaled run first, then any **legacy** backups made by
+older versions, which saved only the `.ovl`. For those it states that the `.aux`/`.ovs` companions
+cannot be restored, and it **skips** any file modified well after that sweep ran — that is a game
+update, and copying the old backup over it would downgrade the file. Verify with Steam afterwards.
 
 ### You need seeds, not (seed, complexity) pairs
 

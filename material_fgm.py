@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import copy
+import os
 import xml.etree.ElementTree as ET
 
 
@@ -98,10 +99,61 @@ class MaterialFgm:
                 return
         raise KeyError(name)
 
+    def apply_edits(self, attributes=(), textures=()):
+        """Apply [(name, value_text)] and [(slot, array_index)] ALL OR NOTHING.
+
+        Every value is validated and every target located before the first mutation, so an invalid
+        later cell can never leave earlier cells half-committed in the model.
+        """
+        attr_nodes = {n.get("name"): n for n in self.root.findall("./attributes/attribinfo")}
+        tex_nodes = {n.get("name"): n for n in self.root.findall("./textures/textureinfo")}
+        staged_attrs, staged_tex = [], []
+        for name, text in attributes:
+            node = attr_nodes.get(name)
+            if node is None or node.find("value") is None:
+                raise KeyError("no attribute %r" % name)
+            try:
+                staged_attrs.append((node, validate_value(node.get("dtype", ""), text)))
+            except ValueError as e:
+                raise ValueError("%s: %s" % (name, e)) from None
+        for name, index in textures:
+            node = tex_nodes.get(name)
+            ti = node.find("./value/texindex") if node is not None else None
+            if ti is None:
+                raise KeyError("no texture slot %r" % name)
+            try:
+                index = int(str(index).strip())
+            except ValueError:
+                raise ValueError("%s: array index must be an integer" % name) from None
+            if not 0 <= index <= 254:
+                raise ValueError("%s: texture array index must be between 0 and 254" % name)
+            staged_tex.append((ti, str(index)))
+        for node, text in staged_attrs:
+            node.find("value").text = text
+        for ti, text in staged_tex:
+            ti.set("array_index", text)
+
     def save(self, path=None):
-        path = path or self.path
-        ET.indent(self.tree, space="\t")
-        self.tree.write(path, encoding="utf-8", xml_declaration=False)
+        """Atomically write the tree to `path` (default: its own path), verified by reloading.
+
+        The destination is replaced only once the temporary file parses as a supported material
+        whose values equal the in-memory tree. `self.path` changes only after that succeeds.
+        """
+        import safe_write
+        path = os.path.abspath(path or self.path)
+        expected = safe_write.fgm_semantics(self.root)
+
+        def write(tmp):
+            ET.indent(self.tree, space="\t")
+            self.tree.write(tmp, encoding="utf-8", xml_declaration=False)
+
+        def validate(tmp):
+            MaterialFgm.load(tmp)
+            diff = safe_write.semantic_diff(expected, safe_write.fgm_semantics(tmp))
+            if diff:
+                raise ValueError("saved material does not read back: %s" % ", ".join(list(diff)[:6]))
+
+        safe_write.atomic_write(path, write, validate)
         self.path = path
         return path
 

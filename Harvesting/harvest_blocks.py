@@ -245,74 +245,134 @@ def scan(path, tab, chunk=32 << 20, filter_degenerate=True):
                         yield base + alignment + int(i)*4, hits[0], blk, hits
 
 
-def main(only=(), sweep_table=None):
-    """Reconcile a complete scan before saving. No game files are modified."""
+def main(only=(), sweep_table=None, rescan=False):
+    """Scan captures, reconcile, commit, and record a per-capture result. No game files are touched.
+
+    Which captures: the ones named by `only` (substrings) regardless of their state; otherwise every
+    PENDING capture in the folder -- never scanned, changed since, failed or interrupted. Completed
+    captures are skipped, and OUTDATED ones (another scanner version, fingerprint table or sweep
+    association) are rescanned only with `rescan`. See `capture_ledger`.
+
+    Returns 0, or 2 when any seed is quarantined, or 3 when there was nothing to scan.
+    """
+    import capture_ledger as ledger
     if not os.path.isdir(CAPS):
         sys.exit(f"no capture folder at {CAPS}")
-    caps = sorted(f for f in os.listdir(CAPS) if f.lower().endswith(".rdc"))
+    names = sorted(f for f in os.listdir(CAPS) if f.lower().endswith(".rdc"))
     if only:
-        caps = [c for c in caps if any(o in c for o in only)]
-    if not caps:
-        sys.exit(f"no matching .rdc captures in {CAPS}")
-    if sweep_table and len(caps) != 1:
+        names = [c for c in names if any(o in c for o in only)]
+        if not names:
+            sys.exit(f"no matching .rdc captures in {CAPS}")
+    if sweep_table and len(names) != 1:
         sys.exit("--sweep-table requires exactly one selected capture")
+    paths = [os.path.join(CAPS, c) for c in names]
+    if not os.path.isfile(ledger.default_path()):
+        import harvest_state
+        if harvest_state.has_stamp():
+            # one-time migration: captures older than the old timestamp become OUTDATED
+            ledger.import_legacy_stamp(paths, harvest_state.last_harvest_stamp())
+    if sweep_table:
+        integrity.capture_mapping(paths[0], _hpaths.work_dir(), sweep_table)   # bind before judging
+    if not only:
+        state = ledger.classify(paths)
+        skipped = len(state[ledger.COMPLETED]) + (0 if rescan else len(state[ledger.OUTDATED]))
+        paths = state[ledger.PENDING] + (state[ledger.OUTDATED] if rescan else [])
+        paths.sort()
+        if skipped:
+            print(f"skipping {skipped} capture(s) already harvested"
+                  + ("" if rescan or not state[ledger.OUTDATED] else
+                     f" ({len(state[ledger.OUTDATED])} by an older scanner or table: --rescan)"))
+        if not paths:
+            print("nothing to harvest: every capture is already scanned")
+            return 3
     integrity.read_table(OUT)  # fail before scanning if the user's table is damaged
     bundled = integrity.read_table(os.path.join(_hpaths.DATA, "gradient_coefficients.json"))
-    observations, reports = {}, []
-    for cap in caps:
-        path = os.path.join(CAPS, cap)
-        start = os.stat(path)
-        sweep = integrity.capture_mapping(path, _hpaths.work_dir(), sweep_table)
-        tab = variant_table(sweep)
-        print(f"{cap}: {start.st_size/1e9:.2f} GB; {len(sweep)} capture-bound sweep rows", flush=True)
-        if not sweep:
-            print("  No sweep association: shipped variants only. For a swept capture, "
-                  "select it with --sweep-table <its-seeds.json>.", flush=True)
-        n = ambiguous = 0
-        for off, row, blk, hits in scan(path, tab):
-            pairs = {seed_pair(h) for h in hits}
-            if len(pairs) != 1:
-                ambiguous += 1
-                continue
-            seed, complexity = next(iter(pairs))
-            key = f"{seed}_{complexity}"
-            rec = dict(seed=seed, complexity=complexity,
-                       **{f: list(blk[f]) for f in integrity.FIELDS})
-            rec.update({"from": [row["ovl"].replace(chr(92), "/").split("/")[-1], row["fgm"]],
-                        "capture": cap, "offset": off})
-            integrity.validate(rec, key)
-            variants = observations.setdefault(key, [])
-            # Repeated buffer copies are not independent votes.
-            if not any(r["capture"] == cap and integrity.signature(r) == integrity.signature(rec)
-                       for r in variants):
-                variants.append(rec)
-            n += 1
-        end = os.stat(path)
-        if (start.st_size, start.st_mtime_ns) != (end.st_size, end.st_mtime_ns):
-            raise RuntimeError("capture changed during scan; no coefficients saved: " + cap)
-        reports.append(dict(capture=cap, confirmed=n, ambiguous=ambiguous))
-        print(f"  {n} enabled, plausible, unambiguous blocks; {ambiguous} ambiguous skipped", flush=True)
 
-    existing = integrity.read_table(OUT)
-    report_path = OUT + ".harvest-report.json"
-    # Unresolved contradictions stay quarantined across runs, even if a later
-    # targeted scan happens to contain only one of the contradictory values.
-    if os.path.isfile(report_path):
-        with open(report_path, encoding="utf-8") as fh:
-            previous = json.load(fh)
-        for entries in previous.get("conflicts", {}).values():
-            for entry in entries:
-                if entry['source'] == 'observed':
-                    values = observations.setdefault(entry['key'], [])
-                    if entry['row'] not in values:
-                        values.append(entry['row'])
-    found, conflicts = integrity.reconcile(existing, bundled, observations)
-    integrity.atomic_json(report_path, {"captures": reports, "conflicts": conflicts,
-                                       "observations": observations})
-    integrity.atomic_json(OUT, found)
-    print(f"{len(found)-len(existing)} new pairs; {len(conflicts)} conflicting seeds quarantined")
+    observations, reports, per_capture, scanners = {}, [], {}, {}
+    scanned = []
+    try:
+        for path in paths:
+            cap = os.path.basename(path)
+            start = os.stat(path)
+            sweep = integrity.capture_mapping(path, _hpaths.work_dir())
+            scanners[path] = ledger.scanner_for(path)
+            ledger.mark_scanning([path], scanners[path])
+            scanned.append(path)
+            tab = variant_table(sweep)
+            print(f"{cap}: {start.st_size/1e9:.2f} GB; {len(sweep)} capture-bound sweep rows", flush=True)
+            if not sweep:
+                print("  No sweep association: shipped variants only. For a swept capture, "
+                      "select it with --sweep-table <its-seeds.json>.", flush=True)
+            n = ambiguous = 0
+            mine = []
+            for off, row, blk, hits in scan(path, tab):
+                pairs = {seed_pair(h) for h in hits}
+                if len(pairs) != 1:
+                    ambiguous += 1
+                    continue
+                seed, complexity = next(iter(pairs))
+                key = f"{seed}_{complexity}"
+                rec = dict(seed=seed, complexity=complexity,
+                           **{f: list(blk[f]) for f in integrity.FIELDS})
+                rec.update({"from": [row["ovl"].replace(chr(92), "/").split("/")[-1], row["fgm"]],
+                            "capture": cap, "offset": off})
+                integrity.validate(rec, key)
+                variants = observations.setdefault(key, [])
+                # Repeated buffer copies are not independent votes.
+                if not any(r["capture"] == cap and integrity.signature(r) == integrity.signature(rec)
+                           for r in variants):
+                    variants.append(rec)
+                    mine.append((key, rec))
+                n += 1
+            end = os.stat(path)
+            if (start.st_size, start.st_mtime_ns) != (end.st_size, end.st_mtime_ns):
+                raise RuntimeError("capture changed during scan; no coefficients saved: " + cap)
+            reports.append(dict(capture=cap, confirmed=n, ambiguous=ambiguous))
+            per_capture[path] = {"identity": [start.st_size, start.st_mtime_ns], "confirmed": n,
+                                 "ambiguous": ambiguous, "sweep_rows": len(sweep), "observed": mine}
+            print(f"  {n} enabled, plausible, unambiguous blocks; {ambiguous} ambiguous skipped",
+                  flush=True)
+
+        # Read, reconcile and write under the table's writer lock: an import or a second harvest
+        # that finishes meanwhile would otherwise be overwritten by this run's copy of the table.
+        # Previous quarantined contradictions are re-added inside `commit`, so a later targeted scan
+        # that happens to contain only one of the contradictory values cannot settle them.
+        found, conflicts, before, existing = integrity.commit(
+            OUT, bundled, observations, {"operation": "harvest", "captures": reports},
+            with_existing=True)
+    except BaseException as exc:
+        # nothing was committed: every capture this run touched stays pending
+        if scanned:
+            try:
+                ledger.mark_failed(scanned, "%s: %s" % (type(exc).__name__, exc))
+            except Exception:
+                pass
+        raise
+
+    results = {}
+    for path, r in per_capture.items():
+        new, matched, disputed = set(), set(), set()
+        for key, rec in r.pop("observed"):
+            if str(rec["seed"]) in conflicts:
+                disputed.add(key)
+            elif key in existing and integrity.signature(existing[key]) == integrity.signature(rec):
+                matched.add(key)
+            elif key in found and integrity.signature(found[key]) == integrity.signature(rec):
+                new.add(key)
+        r.update(new=sorted(new), matched=sorted(matched), conflicts=sorted(disputed))
+        results[path] = r
+        cap = os.path.basename(path)
+        if r["confirmed"] == 0:
+            why = ("no sweep association" if not r["sweep_rows"] else "nothing identified")
+            print(f"{cap}: RECOVERED NOTHING ({why}; {r['ambiguous']} ambiguous)")
+        else:
+            print(f"{cap}: {len(new)} new, {len(matched)} already held, {len(disputed)} disputed, "
+                  f"{r['ambiguous']} ambiguous" + ("" if r["sweep_rows"] else "  [no sweep association]"))
+    for path, r in results.items():
+        ledger.mark_completed({path: r}, scanners[path])
+    print(f"{len(found)-before} new pairs; {len(conflicts)} conflicting seeds quarantined")
     print(f"coefficients -> {OUT}")
-    print(f"scan evidence -> {report_path}")
+    print(f"scan evidence -> {integrity.report_path(OUT)}")
     return 2 if conflicts else 0
 
 
@@ -408,6 +468,8 @@ if __name__ == "__main__":
     parser.add_argument("captures", nargs="*", help="capture filename substring(s)")
     parser.add_argument("--sweep-table", help="bind ONE selected capture to its sweep seed table")
     parser.add_argument("--captures-dir", help="capture folder for this run")
+    parser.add_argument("--rescan", action="store_true",
+                        help="also rescan captures completed by an older scanner, table or sweep")
     parser.add_argument("--selftest", action="store_true")
     args = parser.parse_args()
     if args.captures_dir:
@@ -415,4 +477,4 @@ if __name__ == "__main__":
     if args.selftest:
         selftest()
     else:
-        sys.exit(main(only=tuple(args.captures), sweep_table=args.sweep_table))
+        sys.exit(main(only=tuple(args.captures), sweep_table=args.sweep_table, rescan=args.rescan))

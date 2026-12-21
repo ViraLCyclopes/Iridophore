@@ -37,7 +37,7 @@ class Action(object):
 HarvestState = collections.namedtuple("HarvestState", [
     "game_modified", "backup_count", "manifest_hosts", "swept_seeds",
     "coverage", "missing_seeds", "captures", "new_captures", "blockers", "next_action",
-    "first_run",
+    "first_run", "outdated_captures",
 ])
 
 
@@ -131,8 +131,11 @@ def modified_files():
     Unknown must never read as clean -- calling a modified game clean is what lets a second sweep
     install over it and destroy the restore path.
     """
-    if not backups():
-        return []
+    import sweep_install
+    journaled = sweep_install.modified_files(journal_path())
+    legacy = [b for b in backups() if "SweepRun_" not in b]
+    if not legacy:
+        return journaled
     try:
         import restore_seedsweep_all as rs
         # `rs.MANIFEST` is a module-level constant bound at FIRST import, so it goes stale the
@@ -143,8 +146,26 @@ def modified_files():
     except BaseException:
         # plan() raises SystemExit when the manifest or game folder is missing, and SystemExit is
         # not an Exception -- catch BaseException or this takes the process with it.
-        return backups()
-    return [live or bak for bak, live, same in rows if not same]
+        return journaled + legacy
+    # A live file that changed well AFTER the legacy sweep ran was rewritten by something else (a
+    # game update, a Steam verify): the sweep's edit is no longer there, so it is not "modified by
+    # the sweep" -- and restoring the stale backup over it would be a downgrade. See stale_legacy().
+    return journaled + [live or bak for bak, live, same, after in rows if not same and not after]
+
+
+def stale_legacy():
+    """Legacy backups whose live file changed after that sweep ran. Never restored automatically."""
+    try:
+        import restore_seedsweep_all as rs
+        rs.MANIFEST = _hpaths.manifest()
+        return [live for _bak, live, same, after in rs.plan() if live and not same and after]
+    except BaseException:
+        return []
+
+
+def journal_path():
+    import sweep_install
+    return os.environ.get("JWE3_SWEEP_JOURNAL") or sweep_install.default_journal()
 
 
 def _manifest_hosts():
@@ -157,15 +178,73 @@ def _manifest_hosts():
     return [h.get("species") for h in data.get("hosts", []) if h.get("species")]
 
 
+def swept_seeds_from(data):
+    """Staged seeds in a seed table, whatever format wrote it. Sorted, unique.
+
+    Three formats exist, handled EXPLICITLY:
+
+        [ {"u_globalPaletteSeed": 12, ...}, ... ]   what `gen_seedsweep_v2.seed_row` writes
+        [ 12, 13, ... ]                             legacy bare list
+        { "seeds": [12, 13, ...] }                  legacy wrapper
+
+    The dict rows used to be run through `str(row).isdigit()`, so every generated table read as
+    EMPTY -- the GUI then never offered "spawn and capture" after a sweep was installed.
+    """
+    if isinstance(data, dict):
+        data = data.get("seeds", [])
+    if not isinstance(data, list):
+        return []
+    out = set()
+    for row in data:
+        if isinstance(row, dict):
+            value = row.get("u_globalPaletteSeed")
+        else:
+            value = row
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)) and float(value).is_integer():
+            out.add(int(value))
+        elif isinstance(value, str) and value.strip().lstrip("-").isdigit():
+            out.add(int(value))
+    return sorted(out)
+
+
 def _swept_seeds():
     try:
         with open(_hpaths.seed_table(), "r", encoding="utf-8") as fh:
             data = json.load(fh)
     except (OSError, ValueError):
         return []
-    if isinstance(data, dict):
-        data = data.get("seeds", [])
-    return [int(s) for s in data if str(s).lstrip("-").isdigit()]
+    return swept_seeds_from(data)
+
+
+def _ledger_exists():
+    import capture_ledger
+    return os.path.isfile(capture_ledger.default_path())
+
+
+def capture_states(caps=None):
+    """{"pending", "completed", "outdated"} capture paths, from the per-capture ledger.
+
+    PENDING is what Harvest will scan: never scanned, changed since, failed, or interrupted. A capture
+    written while another scan runs is not in that scan's list, so it stays pending -- the old single
+    timestamp marked such captures harvested without reading them.
+
+    Before the first ledger exists, an old "last harvest" timestamp is honoured READ-ONLY: captures
+    older than it read OUTDATED (offered as a rescan), not pending. `detect` stays side-effect free;
+    `harvest_blocks` performs the actual migration when it next runs.
+    """
+    import capture_ledger
+    caps = _captures() if caps is None else caps
+    cls = capture_ledger.classify(caps)
+    out = {"pending": cls[capture_ledger.PENDING], "completed": cls[capture_ledger.COMPLETED],
+           "outdated": cls[capture_ledger.OUTDATED]}
+    if not _ledger_exists() and has_stamp():
+        stamp = last_harvest_stamp()
+        older = [c for c in out["pending"] if os.path.getmtime(c) < stamp]
+        out["pending"] = [c for c in out["pending"] if c not in older]
+        out["outdated"] = sorted(out["outdated"] + older)
+    return out
 
 
 def captures_dir():
@@ -198,8 +277,10 @@ def game_is_running(process_name=GAME_PROCESS):
 
 def install_blockers():
     """Why a sweep must NOT be installed right now. Empty list means it is safe to install."""
-    reasons = []
-    if modified_files():
+    import sweep_install
+    # The journal's guard is the one the CLI enforces too (the game check is done once, below).
+    reasons = sweep_install.install_blockers(journal_path(), lambda: False)
+    if not reasons and modified_files():
         # Deliberately modified_files(), not backups(): a restored game keeps its backup folder,
         # and blocking on mere existence made every sweep after the first one impossible.
         reasons.append(
@@ -221,8 +302,8 @@ def detect():
     # "backups exist" is NOT "modified" -- restore leaves them on disk. See modified_files().
     modified = bool(modified_files())
     caps = _captures()
-    stamp = last_harvest_stamp()
-    new_caps = [c for c in caps if os.path.getmtime(c) > stamp]
+    states = capture_states(caps)
+    new_caps = states["pending"]
 
     # coverage() returns FOUR values -- (have, total, n_rows, n_user) -- not two.
     have, total, _n_rows, _n_user = coeff_store.coverage()
@@ -267,7 +348,8 @@ def detect():
         new_captures=new_caps,
         blockers=blockers,
         next_action=action,
-        first_run=not has_stamp(),
+        first_run=not has_stamp() and not _ledger_exists(),
+        outdated_captures=states["outdated"],
     )
 
 
@@ -375,6 +457,7 @@ def selftest():
         set_last_harvest_stamp(os.path.getmtime(rdc) + 10)
         st = detect()
         assert st.new_captures == [], st.new_captures
+        assert st.outdated_captures == [rdc], "a legacy-stamped capture is a rescan offer, not new"
         assert st.game_modified is True
         assert st.next_action == Action.RESTORE, st.next_action
         shutil.rmtree(td, ignore_errors=True)
@@ -412,10 +495,11 @@ def selftest():
         assert st.next_action == Action.HARVEST, st.next_action
         shutil.rmtree(td, ignore_errors=True)
 
-        # --- FIRST RUN with captures already on disk must NOT claim they are new.
-        # Someone arriving from the command line already has a full capture folder, all of it
-        # harvested. Calling those "new" sent them straight to Harvest on first open instead of
-        # walking them from the start.
+        # --- FIRST RUN: captures with NO record anywhere are pending, and Harvest is offered.
+        # This REVERSES an earlier rule ("the newest capture on disk is the baseline"), which
+        # declared a folder of never-scanned captures harvested with no evidence. Nothing records
+        # that they were scanned, so they are not; scanning is idempotent, losing them is not.
+        # (Someone migrating from the old timestamp gets OUTDATED instead -- tested above.)
         td, work = fresh()
         caps = os.path.join(td, "caps")
         os.makedirs(caps)
@@ -426,8 +510,8 @@ def selftest():
         st = detect()
         assert st.first_run is True, st.first_run
         assert len(st.captures) == 2, st.captures
-        assert st.new_captures == [], st.new_captures
-        assert st.next_action == Action.PLAN_SWEEP, st.next_action
+        assert len(st.new_captures) == 2, st.new_captures
+        assert st.next_action == Action.HARVEST, st.next_action
         shutil.rmtree(td, ignore_errors=True)
 
         # --- installing a sweep over an ALREADY-MODIFIED game must be refused.

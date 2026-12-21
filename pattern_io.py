@@ -86,9 +86,61 @@ def load_pattern_fgm(path):
     )
 
 
-def save_pattern_fgm(model, path):
-    """Overwrite the key attributes of an existing pattern FGM in place."""
-    ctx, h = _open(path)
+def owned_attribute_names():
+    """Every attribute a PatternModel writes. Everything else must survive a save unchanged."""
+    names = {"u_usePatchwork", "u_usePatternLUT", "u_patchworkFlags"}
+    for family, n in (("colourKey", N_COLOUR_KEYS), ("emissiveKey", N_EMISSIVE_KEYS)):
+        for i in range(1, n + 1):
+            names |= {f"u_{family}_{i:02d}_Position", f"u_{family}_{i:02d}_RGB"}
+    for i in range(1, N_OPACITY_KEYS + 1):
+        names |= {f"u_opacityKey_{i:02d}_Position", f"u_opacityKey_{i:02d}_Value"}
+    return names
+
+
+def _f32(value):
+    import struct
+    if isinstance(value, dict):
+        return {k: _f32(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_f32(v) for v in value]
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return struct.pack("<f", float(value))
+    return value
+
+
+def save_pattern_fgm(model, path, source=None):
+    """Write the model's keys to `path`, taking every other attribute from `source`.
+
+    `source` defaults to `path` (plain Save). Save As must pass the LOADED file: building from an
+    existing destination would carry that file's unrelated attributes into the output.
+
+    Atomic and verified, like `fgm_io.save_fgm`: serialised to a sibling temporary file, reloaded,
+    required to read back exactly this model and to differ from `source` only in key attributes,
+    and only then moved over `path`. On failure `path` is untouched.
+    """
+    import safe_write
+
+    source = source or path
+    if not is_pattern_fgm(source):
+        raise ValueError("%s is not a pattern FGM to build from" % os.path.basename(source))
+
+    def write(tmp):
+        _write_model(model, source, tmp)
+
+    def validate(tmp):
+        back = load_pattern_fgm(tmp)
+        if _f32(back.to_dict()) != _f32(model.to_dict()):
+            raise ValueError("saved pattern does not read back the edited keys")
+        safe_write.require_only_changed(source, tmp, owned_attribute_names())
+
+    safe_write.atomic_write(path, write, validate)
+
+
+def _write_model(model, source, out_path):
+    """Parse `source`, apply the model's keys, serialise to `out_path`. No validation."""
+    ctx, h = _open(source)
     idx = {a.name: i for i, a in enumerate(h.attributes.data)}
     vals = h.value_foreach_attributes.data
 
@@ -109,7 +161,7 @@ def save_pattern_fgm(model, path):
     vals[idx["u_usePatternLUT"]].value[0] = int(bool(model.usePatternLUT))
     vals[idx["u_patchworkFlags"]].value[0] = int(model.patchworkFlags)
 
-    with h.to_xml_file(h, path):
+    with h.to_xml_file(h, out_path):
         pass
 
 

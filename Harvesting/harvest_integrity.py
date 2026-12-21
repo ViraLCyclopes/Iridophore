@@ -1,92 +1,19 @@
-"""Harvest evidence handling. Does not infer or change the GPU block layout."""
+"""Harvest evidence handling. Does not infer or change the GPU block layout.
+
+Row validation, reconciliation, atomic writes and the writer lock live in the package-root
+`coeff_table`, shared with `coeff_store.merge` so imports and harvests obey one rule set. They are
+re-exported here for existing callers.
+"""
 import hashlib
 import json
 import math
 import os
-import tempfile
 
-FIELDS = ('gradOffset', 'gradAmplitude', 'gradFreq', 'gradPhase')
-SEED_FIELDS = ('gradOffset', 'gradAmplitude', 'gradPhase')
-
-
-def signature(row, fields=FIELDS):
-    return tuple(tuple(row[name]) for name in fields)
-
-
-def validate(row, key=None):
-    if not isinstance(row, dict):
-        raise ValueError('coefficient row must be an object')
-    for name in ('seed', 'complexity'):
-        if type(row.get(name)) is not int or row[name] < 0:
-            raise ValueError('invalid ' + name)
-    if row['seed'] > 255:
-        raise ValueError('seed outside 0..255')
-    if key is not None and key != f"{row['seed']}_{row['complexity']}":
-        raise ValueError('key does not match seed/complexity')
-    for name in FIELDS:
-        v = row.get(name)
-        if (not isinstance(v, (list, tuple)) or len(v) != 3 or
-                any(type(x) is not int or not -512 <= x <= 511 for x in v)):
-            raise ValueError('invalid signed 10-bit triple: ' + name)
-
-
-def read_table(path):
-    if not os.path.exists(path):
-        return {}
-    with open(path, encoding='utf-8') as fh:
-        table = json.load(fh)
-    if not isinstance(table, dict):
-        raise ValueError('coefficient table must be an object: ' + path)
-    for key, row in table.items():
-        validate(row, key)
-    return table
-
-
-def atomic_json(path, value):
-    directory = os.path.dirname(os.path.abspath(path))
-    os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix='.harvest-', suffix='.tmp', dir=directory)
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
-            json.dump(value, fh, indent=1, allow_nan=False)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-
-
-def reconcile(existing, bundled, observations):
-    """Reject every new observation of a contradictory seed; never choose by order.
-
-    Incumbents are retained, with disagreements reported for manual investigation.
-    Seed-only coefficients must agree across complexities. Frequency is compared only
-    at equal complexity; no inferred frequency formula is used as measurement proof.
-    """
-    groups = {}
-    for source, table in (('bundled', bundled), ('existing', existing),
-                          ('observed', observations)):
-        for key, value in table.items():
-            for row in (value if source == 'observed' else [value]):
-                validate(row, key)
-                groups.setdefault(row['seed'], []).append((source, key, row))
-    result, rejected = dict(existing), {}
-    for seed, entries in groups.items():
-        if not any(source == 'observed' for source, _, _ in entries):
-            continue
-        pairs = {}
-        for _, key, row in entries:
-            pairs.setdefault(key, set()).add(signature(row))
-        conflict = (len({signature(r, SEED_FIELDS) for _, _, r in entries}) > 1 or
-                    any(len(sigs) > 1 for sigs in pairs.values()))
-        if conflict:
-            rejected[str(seed)] = [dict(source=s, key=k, row=r) for s, k, r in entries]
-            continue
-        for source, key, row in entries:
-            if source == 'observed' and key not in result:
-                result[key] = row
-    return result, rejected
+import _hpaths  # noqa: F401  (puts the package root on sys.path)
+from coeff_table import (  # noqa: F401,E402  (re-exported)
+    FIELDS, SEED_FIELDS, TableBusy, atomic_json, commit, conflict_seeds, locked, read_report,
+    read_table, reconcile, report_path, signature, validate,
+)
 
 
 def capture_mapping(path, work_dir, supplied=None):

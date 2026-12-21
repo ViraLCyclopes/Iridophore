@@ -56,10 +56,11 @@ Both come from the same add-on install, and both build the *real* material.
 shows a red banner with **Restore** one click away, in every state. Any step is reachable directly
 from the action bar; disabled buttons say why in their tooltip.
 
-**It modifies game OVL files** when you install a sweep. Originals are backed up first, restore is
-always available, and it refuses outright to install over an already-modified game (that would back
-up the modified files as if they were the originals and destroy the restore path) or while the game
-is running. Steam ▸ Properties ▸ Installed Files ▸ Verify integrity is the fallback.
+**It modifies game OVL files** when you install a sweep. Every file of each target OVL family is
+hashed and backed up, edits are verified on staged copies before anything is deployed, and the run is
+journaled so restore puts back exactly what changed — leaving alone anything a game update changed
+since. It refuses to install over an unrestored sweep or while the game is running. Steam ▸
+Properties ▸ Installed Files ▸ Verify integrity is the fallback.
 
 Harvests are shareable — export yours, merge someone else's. Pooling captures is much the fastest
 way to finish the remaining seeds.
@@ -180,11 +181,24 @@ your imported dino.
 **7. Drag sliders.** Every edit re-grades the material in the viewport within about a second
 (pushes are debounced ~100 ms, so a drag sends one update, not a hundred).
 
-**8. Save** (*File ▸ Save* / *Save As*), then inject the `.fgm` back into the OVL yourself.
+**8. Save** (*File ▸ Save* / *Save As*, `Ctrl+S` / `Ctrl+Shift+S`), then inject the `.fgm` back
+into the OVL yourself. Save acts on the **tab you are looking at** (Variant, Pattern or Material FGMs).
+
+How saving behaves:
+
+- **Save As always builds from the file you opened** (or the New template), even over an existing
+  file: nothing from the file you overwrite leaks into the result.
+- **A save never half-writes a file.** It writes a temporary copy beside the target, reloads it,
+  checks that it holds your edits and that every attribute you did not edit is unchanged, and only
+  then replaces the target. If anything fails, the old file is untouched and your edits stay open.
+- **Unsaved work is protected.** Tabs with changes show `*`; Open, New, pattern Clear, following a
+  Blender import and closing the window ask *Save / Discard / Cancel*. `Ctrl+Z` / `Ctrl+Y` undo per
+  tab, and a slider drag is one undo step. Opening or viewing a file never marks it modified.
 
 To start a variant from scratch, *File ▸ New from template* — pick any existing variant `.fgm` as
-the template. It supplies the ~130 attributes the editor does not expose (shader, texture
-references); your edited values are written on top when you *Save As*.
+the template. **New resets every editor field to the defaults**; the template supplies only what the
+editor does not expose (shader, texture references, the other ~110 attributes). Save As writes the
+result. To start from an existing variant's colours, Open it instead.
 
 ## Mixing species: another dinosaur's variant on your model
 
@@ -219,7 +233,7 @@ plain base texture. That is data, not a failure.
 
 ## Palette seeds — shared, and growing
 
-The exact-vs-approximate split above is a **data** limit, not a code one, and it improves every time
+The measured-vs-missing split above is a **data** limit, not a code one, and it improves every time
 anyone captures a seed. Check your coverage:
 
 ```
@@ -243,12 +257,23 @@ yours back, and how to test all of it yourself.
 
 | | preview |
 |---|---|
-| **Grade** (brightness, saturation, hue rotation, key colour, palette scale/offset/strength) | **exact** |
-| **Gradient** for a seed present in `../gradient_coefficients.json` | **exact** |
-| **Gradient** for any other seed | **approximate** — flat gradient, grade still exact |
+| **Grade** (brightness, saturation, hue rotation, key colour, palette scale/offset/strength) | computed from the FGM |
+| **Gradient** — the badge next to the Build button says which case you are in: | |
+| `gradient: measured` (green) | coefficients captured at this exact seed **and** complexity |
+| `gradient: reconstructed` (amber) | seed captured at another complexity; frequencies rebuilt. `(uncertain)` when only complexity 0 was captured, which cannot show which channels become fast |
+| `gradient: missing` (amber) | seed never captured — flat gradient |
+| `gradient: invalid data` (red) | rows exist but fail validation and are not used |
+| `gradient: disputed` (red) | contradictory captures are quarantined — see `python coeff_review.py` |
 
-The badge next to the Build button reads **gradient: exact** (green) or **gradient: approximate**
-(amber) for the current seed and complexity, so you always know which you are looking at.
+"Measured" describes the **coefficients only**. Masks, lighting and shader terms that have not been
+measured can still make the preview differ from the game, so compare equivalent albedo views before
+calling a preview game-accurate.
+
+The **Preview target** box shows what the next Build will use: the Blender object and the species
+it resolved (and whether that came from the mesh name or the Species box), where the **masks** come
+from, the **LayerJSON**, and the cosmetic **Skin**. A texture folder is only used for the species
+whose masks it holds, and a skin is never applied to a different species — it is cleared, with a
+message, and **Clear skin** removes it by hand.
 
 **In-game colour is always correct regardless of the badge** — the approximation is a limitation of
 the *preview*, not of the file you save. The exact-seed set grows on its own as

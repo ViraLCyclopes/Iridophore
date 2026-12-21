@@ -53,6 +53,7 @@ Then inside Blender:          build_from_json(".../LayerJSON/Lokiceratops_Female
 import json
 import math
 import os
+import struct
 import xml.etree.ElementTree as ET
 
 import bpy
@@ -612,6 +613,220 @@ def _osl_quote(path):
     return '"' + os.path.abspath(path).replace("\\", "/").replace('"', '\\"') + '"'
 
 
+def _osl_height_params(params, tile, material_scale=1.0):
+    # Frame 13174, layer record +40. Shader 0300 %974-%979 expands two half floats.
+    packed = struct.pack("<ee", params.get("pHeightScale", [0.0])[0],
+                         params.get("pHeightOffset", [0.0])[0])
+    scale, offset = struct.unpack("<ee", packed)
+    # PS 0300 %977-979 and %1879 apply material scale after half decoding.
+    factor = HEIGHT_SCALE * material_scale
+    return scale / max(max(tile), 1e-6) * factor, offset * 0.01 * factor
+
+
+_OSL_COORDINATES = r'''
+float sat(float x) { return clamp(x, 0.0, 1.0); }
+// 0300 %575-%595 and %802-%822 pack the filtered samples before %844-%846.
+float mask_unorm8(float x) { return floor(sat(x) * 255.0) / 255.0; }
+float smooth01(float x) { float t = sat(x); return t*t*(3.0 - 2.0*t); }
+float wrap01(float x) { return x - floor(x); }
+
+// 0300 %922-%940 and %1851-%1864. Take derivatives before wrapping.
+float height_lod(vector coord)
+{
+    float footprint = max(length(Dx(coord)), length(Dy(coord)));
+    return clamp(log2(max(1.0, footprint*512.0))-0.5, 0.0, 8.0);
+}
+
+// Frame 13174, SRV 3601: BC4_SNORM. Cobra PNGs store signed bytes biased by 128.
+float signed_height(float h) { return clamp((255.0*h-128.0)/127.0, -1.0, 1.0); }
+color height_colour(color sample_value) { return color(signed_height(sample_value[0])); }
+
+float plane_mix(float prev, float next_h, float weight)
+{
+    float t = 2.0*weight - 1.0;
+    float d = (next_h-prev)*10000.0;
+    return mix(prev, next_h, sat(((d-t)*(1.0-sat(abs(t)))+t)*0.5+0.5));
+}
+
+// 0300 %987-%1029 uses height competition only for the blend accumulator.
+// Slopes and roughness still use the original normal weights.
+float plane_height(float hy, float hx, float hz, vector w, float amp, float bias)
+{
+    float yx = plane_mix(hy*amp+bias*w[1], hx*amp+bias*w[0], w[0]);
+    return plane_mix(yx, hz*amp+bias*w[2], w[2]);
+}
+
+void projected_uv(float raw_u, float raw_v, float offset_u, float offset_v,
+              float tile_u, float tile_v, float pivot_u, float pivot_v, float angle,
+              output float uo, output float vo)
+{
+    // 0300 %941-%972 rotates about the unshifted pivot. The final +1
+    // in %967 cancels under repeat wrapping only AFTER the rotation.
+    float a = (raw_u - offset_u) * tile_u - pivot_u;
+    float b = (raw_v - offset_v) * tile_v - pivot_v;
+    float c = cos(angle);
+    float s = sin(angle);
+    uo = wrap01(a*c - b*s + pivot_u);
+    vo = wrap01(a*s + b*c + pivot_v);
+}
+
+void layer_uv(vector warp, float raw_u, float raw_v, float offset_u, float offset_v,
+              float tile_u, float tile_v, float pivot_u, float pivot_v, float angle,
+              output float uo, output float vo)
+{
+    // Only the mesh UV branch shifts the pivot before rotation (%1840).
+    projected_uv((raw_u-offset_u)*tile_u + warp[0], (raw_v-offset_v)*tile_v + warp[1],
+                 0.0, 0.0, 1.0, 1.0,
+                 pivot_u, pivot_v - 1.0, angle, uo, vo);
+}
+'''
+
+
+def _osl_coordinates():
+    # Cobra converts V to 1-V on import. Work in game UVs until the texture
+    # lookup. Probed with PNG texel centres in Cycles CPU 4.5.9 and 5.2.6.
+    row = "1.0-v" if bpy.app.version >= (5, 0, 0) else "v"
+    return _OSL_COORDINATES + "float png_v(float v) { return " + row + "; }\n" + r'''
+// Optional captured BC4 levels 0..8, stacked with one periodic texel on all edges.
+float atlas_raw(string filename, float su, float tv, float level)
+{
+    float dim = 512.0 / exp2(level);
+    float top = 1024.0-2.0*dim+2.0*level;
+    float x = (1.0+wrap01(su)*dim)/514.0;
+    float y = (top+1.0+wrap01(tv)*dim)/1040.0;
+    color h = texture(filename, x, png_v(y), "width", 0.0, "interp", "bilinear");
+    return h[0];
+}
+
+float atlas_level(string filename, float su, float tv, float level)
+{
+    return signed_height(atlas_raw(filename, su, tv, level));
+}
+
+float atlas_rough(string filename, float su, float tv)
+{
+    float lod = height_lod(vector(su, tv, 0.0));
+    float lo = floor(lod);
+    float a = atlas_raw(filename, su, tv, lo);
+    if (lo == lod) return a;
+    return mix(a, atlas_raw(filename, su, tv, lo+1.0), lod-lo);
+}
+
+float atlas_height(string filename, float su, float tv, float lod)
+{
+    float lo = floor(lod);
+    float a = atlas_level(filename, su, tv, lo);
+    if (lo == lod) return a;
+    return mix(a, atlas_level(filename, su, tv, lo+1.0), lod-lo);
+}
+'''
+
+
+def _height_lod_expr(projected, tile):
+    if projected:
+        return f"height_lod(q * {max(tile):.9g})"
+    return f"height_lod(vector(UV[0]*{tile[0]:.9g}, UV[1]*{tile[1]:.9g}, 0.0))"
+
+
+_REST_INPUTS = """    point RestPosition = point(0.0),
+    vector RestNormal = vector(0.0),
+    vector GameTangent = vector(0.0),
+    float FlipBitangent = 0.0,
+    vector WarpOffset = vector(0.0),
+"""
+
+
+def _osl_projection_basis(position):
+    # VS 0299 exports decoded, unskinned position and normal as signatures
+    # 11 and 10. PS 0300 uses these for both swatch coordinates and weights.
+    return f'''
+    int bound = dot(RestNormal, RestNormal) > 1.0e-10;
+    point object_p = bound ? RestPosition : transform("common", "object", {position});
+    vector blender_q = vector(object_p) - vector(ModelCenter);
+    normal blender_n = bound ? normalize(normal(RestNormal)) : normalize(transform("common", "object", N));
+    // PS 0300 %456-468 and %726-734 use the interpolated rest basis before normalization.
+    vector raw_n = vector(-RestNormal[0], RestNormal[2], -RestNormal[1]);
+    vector warp3 = GameTangent*WarpOffset[0] + cross(raw_n, GameTangent) *
+                   (FlipBitangent > 0.5 ? -WarpOffset[1] : WarpOffset[1]);
+'''
+
+
+def captured_projection_options(obj):
+    """Carry forward a capture already bound to this object's active OSL material."""
+    mat = obj.active_material
+    if obj.type != "MESH" or not mat or mat.get("jwe3_layer_backend") != "OSL" or not mat.node_tree:
+        return {}
+    stack = mat.node_tree.nodes.get("JWE3 OSL Layer Stack")
+    if not stack or not stack.inputs.get("UV") or not stack.inputs["UV"].is_linked:
+        return {}
+    uv = stack.inputs["UV"].links[0].from_node
+    if getattr(uv, "uv_map", "") != "JWE3_CapturedUV":
+        return {}
+    for socket, name, domain, kind in (
+        ("RestPosition", "JWE3_CapturedPosition", "POINT", "FLOAT_VECTOR"),
+        ("RestNormal", "ct_normals", "CORNER", "FLOAT_VECTOR"),
+        ("GameTangent", "JWE3_GameTangent", "CORNER", "FLOAT_VECTOR"),
+        ("FlipBitangent", "JWE3_FlipBitangent", "CORNER", "FLOAT"),
+    ):
+        attr = obj.data.attributes.get(name)
+        link = stack.inputs[socket].links
+        if (not attr or attr.domain != domain or attr.data_type != kind or not link
+                or getattr(link[0].from_node, "attribute_name", "") != name):
+            raise ValueError(f"Missing or invalid capture binding for {name}")
+    if not obj.data.uv_layers.get(uv.uv_map) or stack.inputs["WarpOffset"].is_linked:
+        raise ValueError("Expected captured UVs and a constant warp offset")
+    return dict(layer_backend="OSL", projection_object=obj,
+                projection_position_scale=stack.inputs["PositionScale"].default_value,
+                projection_position_center=tuple(stack.inputs["ModelCenter"].default_value),
+                captured_warp=tuple(stack.inputs["WarpOffset"].default_value))
+
+
+def _bind_projection(obj, stack, height_group, captured_warp=None):
+    """Supply object-space rest data to both OSL stages before deformation."""
+    from array import array
+
+    mesh = obj.data
+    if obj.type != "MESH" or obj.mode != "OBJECT" or obj.is_evaluated:
+        raise ValueError("Projection needs the original mesh object in Object Mode")
+
+    def capture(name, domain, source, field):
+        attr = mesh.attributes.get(name)
+        if attr is not None and (attr.domain != domain or attr.data_type != "FLOAT_VECTOR"
+                                 or not mesh.get("jwe3_projection_" + name)):
+            raise ValueError(f"Cannot replace existing attribute {name}")
+        values = array("f", [0.0]) * (3 * len(source))
+        source.foreach_get(field, values)
+        if attr is None:
+            attr = mesh.attributes.new(name, "FLOAT_VECTOR", domain)
+            mesh["jwe3_projection_" + name] = True
+        attr.data.foreach_set("vector", values)
+        return attr.name
+
+    position = ("JWE3_CapturedPosition" if captured_warp is not None else
+                capture("JWE3_RestPosition", "POINT", mesh.vertices, "co"))
+    normals = mesh.attributes.get("ct_normals")
+    if normals and normals.domain == "CORNER" and normals.data_type == "FLOAT_VECTOR":
+        normal = normals.name
+    else:
+        normal = capture("JWE3_RestNormal", "CORNER", mesh.corner_normals, "vector")
+    mesh.update()
+    height = height_group.nodes["JWE3 OSL Height Normal"]
+    bindings = [("RestPosition", position), ("RestNormal", normal)]
+    if captured_warp is not None:
+        bindings.extend([("GameTangent", "JWE3_GameTangent"), ("FlipBitangent", "JWE3_FlipBitangent")])
+    for script in (stack, height):
+        tree = script.id_data
+        if captured_warp is not None:
+            script.inputs["WarpOffset"].default_value = captured_warp
+        for index, (socket, name) in enumerate(bindings):
+            attr = tree.nodes.new("ShaderNodeAttribute")
+            attr.attribute_name = name
+            attr.label = name
+            attr.location = (script.location.x - 280, script.location.y - 520 - 220 * index)
+            output = "Fac" if socket == "FlipBitangent" else "Vector"
+            tree.links.new(attr.outputs[output], script.inputs[socket])
+
+
 def _osl_layer_stack_source(layer_entries, shader_name):
     """Generate one compact OSL shader for the complete ordered layer stack.
 
@@ -621,47 +836,42 @@ def _osl_layer_stack_source(layer_entries, shader_name):
     0300's sharpened three-plane weights. Texture names are literals because Blender deliberately
     omits OSL string parameters from Script-node sockets.
     """
-    out = [r'''
-float sat(float x) { return clamp(x, 0.0, 1.0); }
-float smooth01(float x) { x = sat(x); return x*x*(3.0 - 2.0*x); }
-float wrap01(float x) { return x - floor(x); }
-
-void layer_uv(float raw_u, float raw_v, float offset_u, float offset_v,
-              float tile_u, float tile_v, float pivot_u, float pivot_v, float angle,
-              output float uo, output float vo)
-{
-    // IR %941-%972. The extracted pivot convention contains an integer V shift;
-    // explicit repeat wrapping makes that shift immaterial while preserving rotation.
-    float py = pivot_v - 1.0;
-    float a = (raw_u - offset_u) * tile_u - pivot_u;
-    float b = (raw_v - offset_v) * tile_v - py;
-    float c = cos(angle);
-    float s = sin(angle);
-    uo = wrap01(a*c - b*s + pivot_u);
-    vo = wrap01(a*s + b*c + py);
-}
+    out = [_osl_coordinates(), r'''
 
 color repeat_sample(string filename, float su, float tv)
 {
-    return texture(filename, wrap01(su), wrap01(tv),
+    return texture(filename, wrap01(su), png_v(wrap01(tv)), "width", 0.70710678,
                    "missingcolor", color(1.0, 0.0, 1.0));
 }
 
 color projected_sample(string filename, vector q, vector weights,
                        float offset_u, float offset_v, float tile_u, float tile_v,
-                       float pivot_u, float pivot_v, float angle)
+                       float pivot_u, float pivot_v, float angle,
+                       int height_only, float amp, float bias, float lod)
 {
     float uy, vy, ux, vx, uz, vz;
     // Shader 0300: (-X,-Z)*|Ny|, (-Z,-Y)*|Nx|, (-X,-Y)*|Nz|.
-    layer_uv(-q[0], -q[2], offset_u, offset_v, tile_u, tile_v,
+    projected_uv(-q[0], -q[2], offset_u, offset_v, tile_u, tile_v,
              pivot_u, pivot_v, angle, uy, vy);
-    layer_uv(-q[2], -q[1], offset_u, offset_v, tile_u, tile_v,
+    projected_uv(-q[2], -q[1], offset_u, offset_v, tile_u, tile_v,
              pivot_u, pivot_v, angle, ux, vx);
-    layer_uv(-q[0], -q[1], offset_u, offset_v, tile_u, tile_v,
+    projected_uv(-q[0], -q[1], offset_u, offset_v, tile_u, tile_v,
              pivot_u, pivot_v, angle, uz, vz);
+    // Packed red is BC4_UNORM. Each plane uses its own footprint with -0.5 bias.
+    if (height_only == 0 && lod >= 0.0)
+        return color(atlas_rough(filename, uy, vy)*weights[1] +
+                     atlas_rough(filename, ux, vx)*weights[0] +
+                     atlas_rough(filename, uz, vz)*weights[2]);
+    if (height_only != 0 && lod >= 0.0)
+        return color(plane_height(atlas_height(filename, uy, vy, lod),
+                                  atlas_height(filename, ux, vx, lod),
+                                  atlas_height(filename, uz, vz, lod), weights, amp, bias));
     color plane_y = repeat_sample(filename, uy, vy);
     color plane_x = repeat_sample(filename, ux, vx);
     color plane_z = repeat_sample(filename, uz, vz);
+    if (height_only != 0)
+        return color(plane_height(signed_height(plane_y[0]), signed_height(plane_x[0]),
+                                  signed_height(plane_z[0]), weights, amp, bias));
     return plane_y*weights[1] + plane_x*weights[0] + plane_z*weights[2];
 }
 
@@ -681,6 +891,7 @@ color sat_contrast(color value, float saturation, float contrast)
     out.append("    point ModelCenter = point(0.0),\n")
     out.append("    float PositionScale = 1.0,\n")
     out.append("    float ReliefScale = 1.0,\n")
+    out.append(_REST_INPUTS)
     out.append("    int RoughLayerLimit = 16,\n")
     out.append("    output color Albedo = color(0.5),\n")
     out.append("    output float Height = 0.0,\n")
@@ -688,10 +899,8 @@ color sat_contrast(color value, float saturation, float contrast)
     out.append("    output float Rough = 0.3,\n")
     out.append("    output float Weight = 0.0,\n")
     out.append("    output normal DetailNormal = normal(0.0, 0.0, 1.0))\n{\n")
+    out.append(_osl_projection_basis("P"))
     out.append(r'''
-    point object_p = transform("common", "object", P);
-    vector blender_q = vector(object_p) - vector(ModelCenter);
-    normal blender_n = normalize(transform("common", "object", N));
     // Cobra import: B(X,Y,Z)=G(-X,-Z,Y); invert it before game-space projection.
     vector q = vector(-blender_q[0], blender_q[2], -blender_q[1])*PositionScale;
     normal game_n = normalize(normal(-blender_n[0], blender_n[2], -blender_n[1]));
@@ -715,10 +924,10 @@ color sat_contrast(color value, float saturation, float contrast)
         pivot = p.get("pUVRotationPosition", [0.0, 0.0])
         angle = p.get("pUVRotationAngle", [0.0])[0] * math.pi
         projected = bool(p.get("pUVEnableProjection", [0])[0])
-        args = (f"q, weights, {off[0]:.9g}, {off[1]:.9g}, {tile[0]:.9g}, "
+        args = (f"q + warp3/{max(*tile, 1e-6):.9g}, weights, {off[0]:.9g}, {off[1]:.9g}, {tile[0]:.9g}, "
                 f"{tile[1]:.9g}, {pivot[0]:.9g}, {pivot[1]:.9g}, {angle:.9g}")
         uv_setup = (f"float su_{ordinal}, tv_{ordinal};\n"
-                    f"    layer_uv(UV[0], UV[1], {off[0]:.9g}, {off[1]:.9g}, "
+                    f"    layer_uv(WarpOffset, UV[0], 1.0-UV[1], {off[0]:.9g}, {off[1]:.9g}, "
                     f"{tile[0]:.9g}, {tile[1]:.9g}, {pivot[0]:.9g}, "
                     f"{pivot[1]:.9g}, {angle:.9g}, su_{ordinal}, tv_{ordinal});\n")
         out.append(f"\n    // Layer {layer.get('layer_no', ordinal + 1):02d}: {layer.get('swatch', '')}\n")
@@ -727,14 +936,15 @@ color sat_contrast(color value, float saturation, float contrast)
         # periodic wrapping used by the layer swatches. Without this, the shifted half receives
         # a black mask and remains at the initial (wet-looking) roughness of 0.3.
         out.append(f"    color mask_color_{ordinal} = texture({_osl_quote(mask_path)}, "
-                   f"wrap01(UV[0]), wrap01(UV[1]), \"missingcolor\", color(0.0));\n")
+                   f"wrap01(UV[0]), png_v(wrap01(1.0-UV[1])), \"missingcolor\", color(0.0));\n")
         # Cobra has already split the source RGBA array into one grayscale PNG per channel.
         # Read the grayscale value for every `_R/_G/_B/_A` file; `_A.png`'s PNG alpha is merely
         # opaque storage metadata and reading it would make that layer cover the whole animal.
-        out.append(f"    float mask_{ordinal} = sat(mask_color_{ordinal}[0]);\n")
+        out.append(f"    float mask_{ordinal} = mask_unorm8(mask_color_{ordinal}[0]);\n")
         if not projected:
             out.append("    " + uv_setup)
 
+        hscale, hoff = _osl_height_params(p, tile, layer.get("material_height_scale", 1.0))
         samples = {}
         for slot, suffix, fallback in (("pHeightTexture", "", "color(0.0)"),
                                        ("pDiffuseTexture", "", "color(0.5)"),
@@ -743,18 +953,33 @@ color sat_contrast(color value, float saturation, float contrast)
             var = {"pHeightTexture": "height_tex", "pDiffuseTexture": "diffuse_tex",
                    "pPackedTexture": "packed_tex"}[slot] + f"_{ordinal}"
             if path:
-                expr = (f"projected_sample({_osl_quote(path)}, {args})" if projected else
+                is_height = int(slot == "pHeightTexture")
+                atlas = layer.get("height_mip_atlas") if is_height else None
+                if slot == "pPackedTexture":
+                    atlas = layer.get("rough_mip_atlas")
+                lod = _height_lod_expr(projected, tile) if atlas else "-1.0"
+                if atlas:
+                    path = atlas
+                expr = (f"projected_sample({_osl_quote(path)}, {args}, {is_height}, "
+                        f"{hscale:.9g}, {hoff:.9g}, {lod})" if projected else
                         f"repeat_sample({_osl_quote(path)}, su_{ordinal}, tv_{ordinal})")
+                if atlas and not projected and not is_height:
+                    expr = f"color(atlas_rough({_osl_quote(path)}, su_{ordinal}, tv_{ordinal}))"
+                elif atlas and not projected:
+                    expr = f"color(atlas_height({_osl_quote(path)}, su_{ordinal}, tv_{ordinal}, {lod}))"
+                elif is_height and not projected:
+                    expr = f"height_colour({expr})"
             else:
                 expr = fallback
             out.append(f"    color {var} = {expr};\n")
             samples[slot] = var
 
-        norm = 1.0 / max(max(tile), 1e-6)
-        hscale = p.get("pHeightScale", [0.0])[0] * norm * HEIGHT_SCALE
-        hoff = p.get("pHeightOffset", [0.0])[0] * 0.01 * HEIGHT_SCALE
-        out.append(f"    float layer_bump_{ordinal} = {samples['pHeightTexture']}[0]*{hscale:.9g};\n")
-        out.append(f"    float layer_height_{ordinal} = layer_bump_{ordinal}+{hoff:.9g};\n")
+        if projected:
+            out.append(f"    float layer_height_{ordinal} = {samples['pHeightTexture']}[0];\n")
+            out.append(f"    float layer_bump_{ordinal} = layer_height_{ordinal}-({hoff:.9g});\n")
+        else:
+            out.append(f"    float layer_bump_{ordinal} = {samples['pHeightTexture']}[0]*{hscale:.9g};\n")
+            out.append(f"    float layer_height_{ordinal} = layer_bump_{ordinal}+{hoff:.9g};\n")
         scale_a = p.get("pHeightBlendScaleA", [0.0])[0]
         scale_b = p.get("pHeightBlendScaleB", [0.0])[0]
         out.append(f"    float mt_{ordinal} = 2.0*smooth01(mask_{ordinal})-1.0;\n")
@@ -836,51 +1061,59 @@ def _osl_layer_stack_node(nt, layer_entries, mat_name, position_scale, position_
     return node
 
 
-def _osl_height_normal_source(layer_entries, shader_name):
+def _osl_height_normal_source(layer_entries, shader_name, screen_slopes=False):
     """Compact height-only OSL stage.
 
     OptiX cannot differentiate the complete colour/remap/roughness program, but the layer normal
     only needs blend masks and height slices. Keeping those lookups in a second script makes the
     derivative program small enough while preserving the exact layer height/blend order.
     """
-    out = [r'''
-float sat(float x) { return clamp(x, 0.0, 1.0); }
-float smooth01(float x) { x = sat(x); return x*x*(3.0 - 2.0*x); }
-float wrap01(float x) { return x - floor(x); }
-
-void layer_uv(float raw_u, float raw_v, float offset_u, float offset_v,
-              float tile_u, float tile_v, float pivot_u, float pivot_v, float angle,
-              output float uo, output float vo)
-{
-    float py = pivot_v - 1.0;
-    float a = (raw_u - offset_u) * tile_u - pivot_u;
-    float b = (raw_v - offset_v) * tile_v - py;
-    float c = cos(angle);
-    float s = sin(angle);
-    uo = wrap01(a*c - b*s + pivot_u);
-    vo = wrap01(a*s + b*c + py);
-}
+    out = [_osl_coordinates(), r'''
 
 color repeat_sample(string filename, float su, float tv)
 {
-    return texture(filename, wrap01(su), wrap01(tv),
-                   "width", 0.0, "missingcolor", color(0.0));
+    // 512-square swatches. Explicitly interpolate across the last and first
+    // texel centres when the bilinear footprint straddles a tile boundary.
+    float edge = 0.5 / 512.0;
+    float u0 = wrap01(su), v0 = png_v(wrap01(tv));
+    float u1 = clamp(u0, edge, 1.0-edge);
+    float v1 = clamp(v0, edge, 1.0-edge);
+    float wu = abs(u0-u1)*512.0, wv = abs(v0-v1)*512.0;
+    color row = texture(filename, u1, v1, "width", 0.0, "missingcolor", color(0.0));
+    if (wu > 0.0)
+        row = mix(row, texture(filename, 1.0-u1, v1, "width", 0.0), wu);
+    if (wv > 0.0) {
+        color other = texture(filename, u1, 1.0-v1, "width", 0.0);
+        if (wu > 0.0)
+            other = mix(other, texture(filename, 1.0-u1, 1.0-v1, "width", 0.0), wu);
+        row = mix(row, other, wv);
+    }
+    return row;
 }
 
-void height_sample(string filename, float su, float tv,
+void height_sample(string filename, float su, float tv, float lod,
                    output float h, output float du, output float dv)
 {
     // Extracted swatch-array slices are 512x512. Return derivatives per normalised texture
     // coordinate, using the same four-neighbour central difference as shader 0300.
     float e = 0.001953125;
+    if (lod >= 0.0) {
+        float step_uv = e*exp2(lod);
+        h = atlas_height(filename, su, tv, lod);
+        du = (atlas_height(filename, su+step_uv, tv, lod)
+            - atlas_height(filename, su-step_uv, tv, lod))/(2.0*step_uv);
+        dv = (atlas_height(filename, su, tv+step_uv, lod)
+            - atlas_height(filename, su, tv-step_uv, lod))/(2.0*step_uv);
+        return;
+    }
     color hc = repeat_sample(filename, su, tv);
     color hr = repeat_sample(filename, su+e, tv);
     color hl = repeat_sample(filename, su-e, tv);
     color hu = repeat_sample(filename, su, tv+e);
     color hd = repeat_sample(filename, su, tv-e);
-    h = hc[0];
-    du = (hr[0] - hl[0]) * 256.0;
-    dv = (hu[0] - hd[0]) * 256.0;
+    h = signed_height(hc[0]);
+    du = (signed_height(hr[0]) - signed_height(hl[0])) * 256.0;
+    dv = (signed_height(hu[0]) - signed_height(hd[0])) * 256.0;
 }
 
 color projected_sample(string filename, vector q, vector weights,
@@ -888,11 +1121,11 @@ color projected_sample(string filename, vector q, vector weights,
                        float pivot_u, float pivot_v, float angle)
 {
     float uy, vy, ux, vx, uz, vz;
-    layer_uv(-q[0], -q[2], offset_u, offset_v, tile_u, tile_v,
+    projected_uv(-q[0], -q[2], offset_u, offset_v, tile_u, tile_v,
              pivot_u, pivot_v, angle, uy, vy);
-    layer_uv(-q[2], -q[1], offset_u, offset_v, tile_u, tile_v,
+    projected_uv(-q[2], -q[1], offset_u, offset_v, tile_u, tile_v,
              pivot_u, pivot_v, angle, ux, vx);
-    layer_uv(-q[0], -q[1], offset_u, offset_v, tile_u, tile_v,
+    projected_uv(-q[0], -q[1], offset_u, offset_v, tile_u, tile_v,
              pivot_u, pivot_v, angle, uz, vz);
     color plane_y = repeat_sample(filename, uy, vy);
     color plane_x = repeat_sample(filename, ux, vx);
@@ -904,17 +1137,23 @@ color projected_sample(string filename, vector q, vector weights,
     out.append("    point UV = point(0.0),\n")
     out.append("    point ModelCenter = point(0.0),\n")
     out.append("    float PositionScale = 1.0,\n")
-    native_relief = bpy.app.version >= (5, 0, 0)
+    out.append(_REST_INPUTS)
+    native_relief = bpy.app.version >= (5, 0, 0) and not screen_slopes
+    if screen_slopes:
+        out.append("    vector BaseNormal = vector(0.0), float Strength = 1.0,\n")
+        out.append("    output vector SurfaceNormal = vector(0.0),\n")
     if native_relief:
+        # Cycles offsets linked position inputs when evaluating Bump. An
+        # implicit P inside the Script stays fixed and loses projected relief.
+        out.append("    point WorldPosition = point(0.0),\n")
         for ordinal in range(len(layer_entries)):
             out.append(f"    output float LayerHeight{ordinal:02d} = 0.0,\n")
             out.append(f"    output float LayerBlend{ordinal:02d} = 0.0,\n")
     out.append("    output vector UVGradient = vector(0.0),\n")
     out.append("    output vector ProjectedDelta = vector(0.0))\n{\n")
+    position = "WorldPosition" if native_relief else "P"
+    out.append(_osl_projection_basis(position))
     out.append(r'''
-    point object_p = transform("common", "object", P);
-    vector blender_q = vector(object_p) - vector(ModelCenter);
-    normal blender_n = normalize(transform("common", "object", N));
     vector q = vector(-blender_q[0], blender_q[2], -blender_q[1])*PositionScale;
     normal game_n = normalize(normal(-blender_n[0], blender_n[2], -blender_n[1]));
     vector raw_w = vector(
@@ -935,12 +1174,14 @@ color projected_sample(string filename, vector q, vector weights,
         angle = p.get("pUVRotationAngle", [0.0])[0] * math.pi
         projected = bool(p.get("pUVEnableProjection", [0])[0])
         out.append(f"\n    color hm_{ordinal} = texture({_osl_quote(mask_path)}, "
-                   f"wrap01(UV[0]), wrap01(UV[1]), \"missingcolor\", color(0.0));\n")
-        out.append(f"    float mask_{ordinal} = sat(hm_{ordinal}[0]);\n")
+                   f"wrap01(UV[0]), png_v(wrap01(1.0-UV[1])), \"missingcolor\", color(0.0));\n")
+        out.append(f"    float mask_{ordinal} = mask_unorm8(hm_{ordinal}[0]);\n")
         hp = _slice_path(layer, "pHeightTexture")
-        norm = 1.0 / max(max(tile), 1e-6)
-        hscale = p.get("pHeightScale", [0.0])[0] * norm * HEIGHT_SCALE
-        hoff = p.get("pHeightOffset", [0.0])[0] * 0.01 * HEIGHT_SCALE
+        atlas = layer.get("height_mip_atlas") if hp else None
+        lod = _height_lod_expr(projected, tile) if atlas else "-1.0"
+        if atlas:
+            hp = atlas
+        hscale, hoff = _osl_height_params(p, tile, layer.get("material_height_scale", 1.0))
         scale_a = p.get("pHeightBlendScaleA", [0.0])[0]
         scale_b = p.get("pHeightBlendScaleB", [0.0])[0]
         if hp and projected:
@@ -950,13 +1191,14 @@ color projected_sample(string filename, vector q, vector weights,
                     f"{pivot[0]:.9g}, {pivot[1]:.9g}, {angle:.9g}")
             out.append(f"    float uy_{ordinal}, vy_{ordinal}, ux_{ordinal}, vx_{ordinal}, "
                        f"uz_{ordinal}, vz_{ordinal};\n")
-            out.append(f"    layer_uv(-q[0], -q[2], {args}, uy_{ordinal}, vy_{ordinal});\n")
-            out.append(f"    layer_uv(-q[2], -q[1], {args}, ux_{ordinal}, vx_{ordinal});\n")
-            out.append(f"    layer_uv(-q[0], -q[1], {args}, uz_{ordinal}, vz_{ordinal});\n")
+            out.append(f"    vector shifted_{ordinal} = q + warp3/{max(*tile, 1e-6):.9g};\n")
+            for plane, i, j in (("y", 0, 2), ("x", 2, 1), ("z", 0, 1)):
+                out.append(f"    projected_uv(-shifted_{ordinal}[{i}], -shifted_{ordinal}[{j}], "
+                           f"{args}, u{plane}_{ordinal}, v{plane}_{ordinal});\n")
             for plane, uvar, vvar in (("y", "uy", "vy"), ("x", "ux", "vx"),
                                       ("z", "uz", "vz")):
                 out.append(f"    float hh{plane}_{ordinal}, du{plane}_{ordinal}, dv{plane}_{ordinal};\n")
-                out.append(f"    height_sample({_osl_quote(hp)}, {uvar}_{ordinal}, {vvar}_{ordinal}, "
+                out.append(f"    height_sample({_osl_quote(hp)}, {uvar}_{ordinal}, {vvar}_{ordinal}, {lod}, "
                            f"hh{plane}_{ordinal}, du{plane}_{ordinal}, dv{plane}_{ordinal});\n")
                 out.append(f"    float gr1{plane}_{ordinal} = "
                            f"(du{plane}_{ordinal}*cos({angle:.9g})+dv{plane}_{ordinal}*sin({angle:.9g}))"
@@ -970,30 +1212,39 @@ color projected_sample(string filename, vector q, vector weights,
                        f"-gr1y_{ordinal}*weights[1]-gr1z_{ordinal}*weights[2], "
                        f"-gr2x_{ordinal}*weights[0]-gr2z_{ordinal}*weights[2], "
                        f"-gr2y_{ordinal}*weights[1]-gr1x_{ordinal}*weights[0])*{hscale:.9g};\n")
-            out.append(f"    vector lgp_{ordinal} = transform(\"object\", \"common\", "
-                       f"vector(-gq_{ordinal}[0], -gq_{ordinal}[2], gq_{ordinal}[1])"
-                       f"*PositionScale);\n")
+            if screen_slopes:
+                # Differentiate the warped rest coordinates, never the plane weights.
+                out.append(f"    vector lgp_{ordinal} = vector(dot(gq_{ordinal}, Dx(shifted_{ordinal})), "
+                           f"dot(gq_{ordinal}, Dy(shifted_{ordinal})), 0.0);\n")
+            else:
+                out.append(f"    vector lgp_{ordinal} = transform(\"object\", \"common\", "
+                           f"vector(-gq_{ordinal}[0], -gq_{ordinal}[2], gq_{ordinal}[1])"
+                           f"*PositionScale);\n")
             out.append(f"    vector lgu_{ordinal} = vector(0.0);\n")
         elif hp:
             out.append(f"    float hu_{ordinal}, hv_{ordinal};\n")
-            out.append(f"    layer_uv(UV[0], UV[1], {off[0]:.9g}, {off[1]:.9g}, "
+            out.append(f"    layer_uv(WarpOffset, UV[0], 1.0-UV[1], {off[0]:.9g}, {off[1]:.9g}, "
                        f"{tile[0]:.9g}, {tile[1]:.9g}, {pivot[0]:.9g}, "
                        f"{pivot[1]:.9g}, {angle:.9g}, hu_{ordinal}, hv_{ordinal});\n")
             out.append(f"    float hs_{ordinal}, hdu_{ordinal}, hdv_{ordinal};\n")
-            out.append(f"    height_sample({_osl_quote(hp)}, hu_{ordinal}, hv_{ordinal}, "
+            out.append(f"    height_sample({_osl_quote(hp)}, hu_{ordinal}, hv_{ordinal}, {lod}, "
                        f"hs_{ordinal}, hdu_{ordinal}, hdv_{ordinal});\n")
             out.append(f"    float hgu_{ordinal} = (hdu_{ordinal}*cos({angle:.9g})+"
                        f"hdv_{ordinal}*sin({angle:.9g}))*{tile[0]:.9g}*{hscale:.9g};\n")
             out.append(f"    float hgv_{ordinal} = (-hdu_{ordinal}*sin({angle:.9g})+"
                        f"hdv_{ordinal}*cos({angle:.9g}))*{tile[1]:.9g}*{hscale:.9g};\n")
-            out.append(f"    vector lgu_{ordinal} = vector(hgu_{ordinal}, hgv_{ordinal}, 0.0);\n")
+            out.append(f"    vector lgu_{ordinal} = vector(hgu_{ordinal}, -hgv_{ordinal}, 0.0);\n")
             out.append(f"    vector lgp_{ordinal} = vector(0.0);\n")
         else:
             out.append(f"    float hs_{ordinal} = 0.0;\n")
             out.append(f"    vector lgu_{ordinal} = vector(0.0);\n")
             out.append(f"    vector lgp_{ordinal} = vector(0.0);\n")
         out.append(f"    float bump_{ordinal} = hs_{ordinal}*{hscale:.9g};\n")
-        out.append(f"    float height_{ordinal} = bump_{ordinal}+{hoff:.9g};\n")
+        if hp and projected:
+            out.append(f"    float height_{ordinal} = plane_height(hhy_{ordinal}, hhx_{ordinal}, "
+                       f"hhz_{ordinal}, weights, {hscale:.9g}, {hoff:.9g});\n")
+        else:
+            out.append(f"    float height_{ordinal} = bump_{ordinal}+{hoff:.9g};\n")
         out.append(f"    float mt_{ordinal} = 2.0*smooth01(mask_{ordinal})-1.0;\n")
         out.append(f"    float delta_{ordinal} = (height_{ordinal}*{scale_b:.9g} "
                    f"- accum_height*{scale_a:.9g})*{SHARPNESS:.9g};\n")
@@ -1009,6 +1260,20 @@ color projected_sample(string filename, vector q, vector weights,
         for ordinal in range(len(layer_entries)):
             out.append(f"    LayerHeight{ordinal:02d} = bump_{ordinal};\n")
             out.append(f"    LayerBlend{ordinal:02d} = blend_{ordinal};\n")
+    if screen_slopes:
+        out.append(r'''
+    // PS 0300 %2193-2207, %2606-2660. Reconstruct the surface gradient
+    // after blending slopes. No derivative of the mask or blend factors.
+    float hx = (accum_projected_gradient[0] + dot(accum_uv_gradient, Dx(UV))) * Strength;
+    float hy = (accum_projected_gradient[1] + dot(accum_uv_gradient, Dy(UV))) * Strength;
+    vector base_n = normalize(BaseNormal);
+    vector rx = cross(Dy(P), base_n);
+    vector ry = cross(base_n, Dx(P));
+    float det = dot(Dx(P), rx);
+    SurfaceNormal = normalize(base_n - (rx*hx + ry*hy)*sign(det)/max(abs(det), 1.0e-9));
+}
+''')
+        return "".join(out)
     out.append(r'''
     // OptiX returns zero for Dx(P), Dx(UV), dPdu and dPdv in this Script-node path. Keep UV-space
     // slopes separate for Blender's Tangent Normal Map node; projected gradients already have a
@@ -1020,13 +1285,15 @@ color projected_sample(string filename, vector q, vector weights,
     return "".join(out)
 
 
-def _osl_height_normal_node(nt, layer_entries, mat_name, position_scale, position_center):
+def _osl_height_normal_node(nt, layer_entries, mat_name, position_scale, position_center, screen_slopes=False):
     safe = "".join(ch if ch.isalnum() else "_" for ch in mat_name)
     shader_name = f"JWE3_HeightNormal_{safe}"
+    if screen_slopes:
+        shader_name = f"JWE3_Slopes_{safe}"
     script_text = bpy.data.texts.get(f"{shader_name}.osl") or bpy.data.texts.new(
         f"{shader_name}.osl")
     script_text.clear()
-    script_text.write(_osl_height_normal_source(layer_entries, shader_name))
+    script_text.write(_osl_height_normal_source(layer_entries, shader_name, screen_slopes))
     node = nt.nodes.new("ShaderNodeScript")
     node.mode = "INTERNAL"
     node.script = script_text
@@ -1041,7 +1308,39 @@ def _osl_height_normal_node(nt, layer_entries, mat_name, position_scale, positio
     return node
 
 
-def _osl_height_normal_group(layer_entries, mat_name, position_scale, position_center):
+def _recover_slope_group(name):
+    """Recover N minus the tangent slope before mixing (0300 %2641-%2657).
+
+    Blender Bump gives B = normalize(N - slope). For a unit base N and
+    tangent slope, B / dot(B,N) restores the vector before normalization.
+    Mixing those vectors preserves N and blends only slopes. Cycles still
+    estimates derivatives differently from Frontier's texture taps.
+    """
+    g, src, dst = _new_group(name, [("Base", "NodeSocketVector"),
+                                   ("Bumped", "NodeSocketVector")],
+                            [("Unnormalized", "NodeSocketVector")])
+    dot = g.nodes.new("ShaderNodeVectorMath")
+    dot.operation = "DOT_PRODUCT"
+    g.links.new(src.outputs["Bumped"], dot.inputs[0])
+    g.links.new(src.outputs["Base"], dot.inputs[1])
+    guard = g.nodes.new("ShaderNodeMath")
+    guard.operation = "MAXIMUM"
+    guard.inputs[1].default_value = 1e-5
+    g.links.new(dot.outputs["Value"], guard.inputs[0])
+    inverse = g.nodes.new("ShaderNodeMath")
+    inverse.operation = "DIVIDE"
+    inverse.inputs[0].default_value = 1.0
+    g.links.new(guard.outputs[0], inverse.inputs[1])
+    out = g.nodes.new("ShaderNodeVectorMath")
+    out.operation = "SCALE"
+    g.links.new(src.outputs["Bumped"], out.inputs[0])
+    g.links.new(inverse.outputs[0], out.inputs[3])
+    g.links.new(out.outputs[0], dst.inputs[0])
+    layout(g)
+    return g
+
+
+def _osl_height_normal_group(layer_entries, mat_name, position_scale, position_center, screen_slopes=False):
     """One organised node group containing the compact OSL stage and normal composition."""
     safe = "".join(ch if ch.isalnum() else "_" for ch in mat_name)
     g, gin, gout = _new_group(
@@ -1051,16 +1350,25 @@ def _osl_height_normal_group(layer_entries, mat_name, position_scale, position_c
         [("Normal", "NodeSocketVector")])
     gin.location = (-900, 0)
     gout.location = (700, 0)
-    osl = _osl_height_normal_node(g, layer_entries, mat_name, position_scale, position_center)
+    osl = _osl_height_normal_node(g, layer_entries, mat_name, position_scale, position_center, screen_slopes)
     osl.location = (-650, 180)
     g.links.new(gin.outputs["UV"], osl.inputs["UV"])
+    if screen_slopes:
+        for key in ("BaseNormal", "Strength"):
+            g.links.new(gin.outputs[key], osl.inputs[key])
+        g.links.new(osl.outputs["SurfaceNormal"], gout.inputs["Normal"])
+        return g
 
     # Blender 5.2 OptiX can differentiate scalar outputs from this compact OSL program in both
     # the viewport and F12. Differentiate each layer independently, then apply Cobra's already
-    # computed blend factors to the normals. Differentiating the final blended height instead
+    # computed blend factors to recovered slopes. Differentiating the final blended height instead
     # turns every blend-mask edge into a false cliff. Keeping these nodes inside one group gives
     # the user a compact top-level material without returning to the old expanded layer forest.
     if bpy.app.version >= (5, 0, 0):
+        geometry = g.nodes.new("ShaderNodeNewGeometry")
+        geometry.label = "Position for projected bump samples"
+        geometry.location = (-910, -120)
+        g.links.new(geometry.outputs["Position"], osl.inputs["WorldPosition"])
         native_frame = g.nodes.new("NodeFrame")
         native_frame.name = "JWE3 Native Per-Layer Relief"
         native_frame.label = "Blender 5.x native per-layer relief"
@@ -1070,6 +1378,7 @@ def _osl_height_normal_group(layer_entries, mat_name, position_scale, position_c
         blend_frame.label = "Cobra layer blend chain"
         blend_frame.label_size = 24
 
+        recover = _recover_slope_group(f"JWE3_{safe}_RecoverSlope")
         normal = gin.outputs["BaseNormal"]
         for ordinal, (layer, _mask_path) in enumerate(layer_entries):
             layer_no = layer.get("layer_no", ordinal + 1)
@@ -1077,10 +1386,18 @@ def _osl_height_normal_group(layer_entries, mat_name, position_scale, position_c
             bump.name = f"JWE3 Native Layer {layer_no:02d} Bump"
             bump.label = f"Layer {layer_no:02d}: native height derivative"
             bump.parent = native_frame
-            bump.location = (0, -ordinal * 150)
+            bump.location = (0, -ordinal * 260)
             g.links.new(osl.outputs[f"LayerHeight{ordinal:02d}"], bump.inputs["Height"])
             g.links.new(gin.outputs["Strength"], bump.inputs["Distance"])
             g.links.new(gin.outputs["BaseNormal"], bump.inputs["Normal"])
+
+            slope = g.nodes.new("ShaderNodeGroup")
+            slope.node_tree = recover
+            slope.label = f"Layer {layer_no:02d}: recover slope"
+            slope.parent = native_frame
+            slope.location = (200, -ordinal * 260)
+            g.links.new(gin.outputs["BaseNormal"], slope.inputs["Base"])
+            g.links.new(bump.outputs["Normal"], slope.inputs["Bumped"])
 
             mix = g.nodes.new("ShaderNodeMixRGB")
             mix.name = f"JWE3 Native Layer {layer_no:02d} Mix"
@@ -1088,10 +1405,10 @@ def _osl_height_normal_group(layer_entries, mat_name, position_scale, position_c
             mix.blend_type = "MIX"
             mix.use_clamp = False
             mix.parent = blend_frame
-            mix.location = (0, -ordinal * 150)
+            mix.location = (0, -ordinal * 260)
             g.links.new(osl.outputs[f"LayerBlend{ordinal:02d}"], mix.inputs[0])
             g.links.new(normal, mix.inputs[1])
-            g.links.new(bump.outputs["Normal"], mix.inputs[2])
+            g.links.new(slope.outputs[0], mix.inputs[2])
             normal = mix.outputs[0]
 
         normalise = g.nodes.new("ShaderNodeVectorMath")
@@ -1413,6 +1730,20 @@ def _base_texture(tex_dir, prefix, slot, channel, fgm_path=None):
     return p if os.path.isfile(p) else None
 
 
+def _layered_float(path, name):
+    """Read a scalar from the verified DinosaurLayered material family."""
+    if not path:
+        return None
+    try:
+        root = ET.parse(path).getroot()
+        if root.get("shader_name") != "DinosaurLayered_Layered_Opaque":
+            return None
+        value = float(root.findtext(f".//attribinfo[@name='{name}']/value"))
+        return value if math.isfinite(value) else None
+    except (OSError, ET.ParseError, TypeError, ValueError):
+        return None
+
+
 def base_group(tex_dir, prefix, levels=(0.0, 0.5, 1.0), name="JWE3_Base", fgm_path=None,
                diffuse_override=None):
     """The species' own base maps -- the part the 16 layers sit ON TOP OF.
@@ -1478,18 +1809,32 @@ def base_group(tex_dir, prefix, levels=(0.0, 0.5, 1.0), name="JWE3_Base", fgm_pa
         g.links.new(uv, ntex.inputs["Vector"])
         nsep = g.nodes.new("ShaderNodeSeparateColor")
         g.links.new(ntex.outputs["Color"], nsep.inputs["Color"])
-        x = m("MULTIPLY_ADD", nsep.outputs[0], 2.0, -1.0)
-        y = m("MULTIPLY_ADD", nsep.outputs[1], 2.0, -1.0)
+        contrast = _layered_float(fgm_path or find_base_fgm(tex_dir, prefix), "pNormalContrast")
+        # PS 0300 %2385-2403. Cobra's PNG already stores 1-G, so negate
+        # the decoded DirectX Y after accounting for the asymmetric bias.
+        scale, bias = (2.007874011993408, -0.9999846816062927) if contrast is not None else (2.0, -1.0)
+        x = m("MULTIPLY_ADD", nsep.outputs[0], scale, bias)
+        y = m("MULTIPLY_ADD", nsep.outputs[1], scale, -scale - bias)
         zsq = m("SUBTRACT", m("SUBTRACT", 1.0, m("MULTIPLY", x, x)), m("MULTIPLY", y, y),
                 clamp=True)
         z = m("SQRT", zsq)
-        ncomb = g.nodes.new("ShaderNodeCombineColor")
-        g.links.new(nsep.outputs[0], ncomb.inputs[0])
-        g.links.new(nsep.outputs[1], ncomb.inputs[1])
-        g.links.new(m("MULTIPLY_ADD", z, 0.5, 0.5), ncomb.inputs[2])
+        if contrast is not None:
+            # Frame 13174 has zero instance modifier at dinosaur record +8.
+            g["jwe3_normal_contrast"] = contrast
+            xyz = g.nodes.new("ShaderNodeCombineXYZ")
+            for socket, component in zip(xyz.inputs, (x, y, m("MULTIPLY", z, 1.0 - contrast))):
+                g.links.new(component, socket)
+            unit = m("NORMALIZE", xyz.outputs[0], kind="ShaderNodeVectorMath")
+            encoded = m("MULTIPLY_ADD", unit, (0.5,) * 3, (0.5,) * 3, kind="ShaderNodeVectorMath")
+        else:
+            ncomb = g.nodes.new("ShaderNodeCombineColor")
+            g.links.new(nsep.outputs[0], ncomb.inputs[0])
+            g.links.new(nsep.outputs[1], ncomb.inputs[1])
+            g.links.new(m("MULTIPLY_ADD", z, 0.5, 0.5), ncomb.inputs[2])
+            encoded = ncomb.outputs["Color"]
         nm = g.nodes.new("ShaderNodeNormalMap")
         nm.uv_map = "UV0"
-        g.links.new(ncomb.outputs["Color"], nm.inputs["Color"])
+        g.links.new(encoded, nm.inputs["Color"])
         g.links.new(nm.outputs["Normal"], gout.inputs["Normal"])
         g["jwe3_has_normal"] = True
     else:
@@ -1560,11 +1905,14 @@ def _layout_tail(nt, prev, base):
 def build(layers, mask_dir, mask_prefix, mat_name="JWE3_Layered", bump_distance=1.0,
           levels=(0.0, 0.5, 1.0), use_ao=True, fgm_path=None, base_diffuse_override=None,
           projection_position_scale=DEFAULT_PROJECTION_POSITION_SCALE,
-          projection_position_center=(0.0, 0.0, 0.0), layer_backend="BOX"):
+          projection_position_center=(0.0, 0.0, 0.0), layer_backend="BOX",
+          gradient_scale=None, projection_object=None, captured_warp=None, screen_slopes=False):
     """Build the material as a left-to-right chain of per-layer groups.
 
     Every layer that has a mask channel is included, even if it has no texture in a given slot --
     the shader still blends those, and dropping one silently changes the stack order.
+    Pass the original projection_object for rigged OSL meshes to anchor swatches in rest space.
+    Set screen_slopes only with Cycles CPU OSL, where Dx and Dy are available.
     """
     _SHARED.clear()
     mat = bpy.data.materials.get(mat_name) or bpy.data.materials.new(mat_name)
@@ -1577,7 +1925,7 @@ def build(layers, mask_dir, mask_prefix, mat_name="JWE3_Layered", bump_distance=
         raise ValueError(f"unknown layer backend {layer_backend!r}; expected BOX or OSL")
 
     uv = nt.nodes.new("ShaderNodeUVMap")
-    uv.uv_map = "UV0"
+    uv.uv_map = "JWE3_CapturedUV" if captured_warp is not None else "UV0"
     uv.location = (-400, 0)
     # The OSL stack computes projected coordinates internally. Building the Blender Object-space
     # projection chain as well leaves three dead nodes in the top-level material.
@@ -1605,6 +1953,7 @@ def build(layers, mask_dir, mask_prefix, mat_name="JWE3_Layered", bump_distance=
         if dep:
             mask_stem = os.path.splitext(os.path.basename(dep))[0]
 
+    material_scale = _layered_float(fgm_path or find_base_fgm(mask_dir, mask_prefix), "pLayered_HeightScale")
     layer_entries = []
     for L in layers:
         if not L["used"] or L["blend_texture"] is None:
@@ -1614,6 +1963,8 @@ def build(layers, mask_dir, mask_prefix, mat_name="JWE3_Layered", bump_distance=
         if not os.path.isfile(mp):
             print(f"  L{L['layer_no']:02d} skipped: no mask {os.path.basename(mp)}")
             continue
+        if backend == "OSL" and material_scale is not None:
+            L = dict(L, material_height_scale=material_scale)
         layer_entries.append((L, mp))
 
     prev = None
@@ -1692,20 +2043,35 @@ def build(layers, mask_dir, mask_prefix, mat_name="JWE3_Layered", bump_distance=
         roughness.width = 220
         nt.links.new(base.outputs["BaseRoughness"], roughness.inputs["BaseRoughness"])
         nt.links.new(prev.outputs["Rough"], roughness.inputs["LayerRoughness"])
-        nt.links.new(roughness.outputs["Roughness"], bsdf.inputs["Roughness"])
+        rough_value = roughness.outputs["Roughness"]
+        if screen_slopes and backend == "OSL":
+            # PS 0300 %4404-4407 truncates the dry material roughness to seven bits.
+            math_node = _mk(nt)
+            rough_value = math_node("DIVIDE", math_node("FLOOR", math_node("MULTIPLY", rough_value, 127.0)), 127.0)
+        nt.links.new(rough_value, bsdf.inputs["Roughness"])
         if backend == "OSL" and "DetailNormal" in prev.outputs:
             # Keep the second, compact OSL height program and all normal-composition plumbing in
             # one labelled group. The top-level material stays readable: one colour-stack node,
             # one height-normal node, base material, roughness overlay, and Principled.
             height_normal = nt.nodes.new("ShaderNodeGroup")
             height_normal.node_tree = _osl_height_normal_group(
-                layer_entries, mat_name, projection_position_scale, projection_position_center)
+                layer_entries, mat_name, projection_position_scale, projection_position_center, screen_slopes)
+            if projection_object is not None:
+                _bind_projection(projection_object, prev, height_normal.node_tree, captured_warp)
             height_normal.name = "JWE3 Layer Height Normal"
             height_normal.label = "JWE3 Layer Height Normal"
             height_normal.width = 260
             height_normal.location = (prev.location.x, prev.location.y - 360)
             nt.links.new(uv.outputs["UV"], height_normal.inputs["UV"])
-            height_normal.inputs["Strength"].default_value = bump_distance
+            # 0300 %2200-%2202 scales slopes by half the instance diameter.
+            # Frame 13174 has diameter 10.231293 and position scale 0.19547872.
+            # Use the reciprocal as an estimate unless a measured value is supplied.
+            relief = 1.0
+            if bpy.app.version >= (5, 0, 0):
+                relief = gradient_scale
+                if relief is None:
+                    relief = 1.0 / projection_position_scale if projection_position_scale > 0 else 1.0
+            height_normal.inputs["Strength"].default_value = bump_distance * relief
             if base.node_tree.get("jwe3_has_normal"):
                 nt.links.new(base.outputs["Normal"], height_normal.inputs["BaseNormal"])
             else:

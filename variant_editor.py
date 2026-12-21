@@ -58,8 +58,8 @@ from variant_model import VariantModel          # noqa: E402
 # names off variant_editor.
 from preview_assets import (                    # noqa: E402
     DINO_FILES_DIR, LAYERJSON_DIR, TEXTURES_DIR, AssetError, assets_for, detect_mask_prefix,
-    layers_json_for, mask_dir_for, pick_target_object, preview_paths, previewable_species,
-    sex_from_object_name, species_from_object_name,
+    layers_json_for, mask_dir_for, masks_match_species, pick_target_object, preview_paths,
+    previewable_species, resolve_assets, sex_from_object_name, species_from_object_name,
 )
 
 
@@ -73,6 +73,7 @@ class EditorController:
         self.bridge = bridge
         self.template_path = None     # set by "New from template" until the first Save As
         self.variantset = None        # cosmetic skin adopted by opening a *_variantset_*.fgm
+        self.built = None             # what the last successful Build used (see refresh_preview_info)
 
         window.act_open.triggered.connect(self.on_open)
         window.act_new.triggered.connect(self.on_new)
@@ -85,7 +86,13 @@ class EditorController:
         window.texture_save_button.clicked.connect(self.on_save_texture)
         window.textures_button.clicked.connect(self.on_pick_textures)
         window.textures_clear.clicked.connect(self.on_clear_textures)
+        window.skin_clear_button.clicked.connect(self.do_clear_skin)
+        window.species_combo.currentTextChanged.connect(self.on_species_changed)
+        window.object_name_edit.textChanged.connect(self.on_species_changed)
         self.refresh_textures_row()
+
+        # The window asks "save the variant?" before discarding it; this is how it saves.
+        window.save_variant = self.save_variant_interactive
 
         window.species_combo.addItems(previewable_species())
         if getattr(window, "material_fgm_tab", None) is not None:
@@ -110,6 +117,8 @@ class EditorController:
         except Exception:
             material = None
         if material is not None and getattr(self.window, "material_fgm_tab", None) is not None:
+            if not self._may_replace(self.window.material_fgm_tab):
+                return None
             self.window.material_fgm_tab.load_path(path)
             self.window.tabs.setCurrentWidget(self.window.material_fgm_tab)
             self.window.statusBar().showMessage(
@@ -117,7 +126,9 @@ class EditorController:
             return material
         if fgm_io.is_variantset_fgm(path):
             return self.do_open_variantset(path)
-        model = fgm_io.load_fgm(path)
+        model = fgm_io.load_fgm(path)          # parse first: a bad file must not cost a prompt
+        if not self._may_replace(self.window.scroll):
+            return None
         self.template_path = None
         self.window.load_model(model, path)
         species, sex = fgm_io.species_sex_from_filename(path)
@@ -133,10 +144,14 @@ class EditorController:
         in game, so opening a skin must not discard the grade you are working on.
         """
         info = fgm_io.load_variantset_fgm(path)
-        self.variantset = info if info.get("base_diffuse") else None
         species, sex = fgm_io.species_sex_from_filename(path)
+        # The skin's species is recorded, not inferred later: a base diffuse is painted for one
+        # species' UVs, and applying it to another mesh renders a plausible-looking mess.
+        info["species"], info["sex"] = species, sex
+        self.variantset = info if info.get("base_diffuse") else None
         if species:
             self.select_species(species)
+        self.refresh_preview_info()
         if self.variantset is None:
             self.window.statusBar().showMessage(
                 "%s is a cosmetic skin, but its base diffuse could not be found next to it "
@@ -153,37 +168,81 @@ class EditorController:
         return None
 
     def do_new(self, template_path):
-        """Start a fresh variant. The template supplies everything the model does not carry
-        (shader, textures, the other ~130 attributes); Save As writes the model onto a copy of it."""
+        """Start a fresh variant from a template.
+
+        INTENTIONAL RESET: every field the editor shows goes back to the generic defaults
+        (`VariantModel.template()`), NOT to the template file's own values. The template supplies
+        only what the editor does not edit -- shader, textures and the other ~110 attributes -- and
+        Save As builds the output from it. To start from a variant's own colours, Open it instead.
+
+        The template is checked BEFORE anything is replaced, so picking an unsuitable file (a
+        pattern or layer FGM) leaves the open document exactly as it was.
+        """
+        if not os.path.isfile(template_path):
+            raise FileNotFoundError("template does not exist: %s" % template_path)
+        if not fgm_io.is_variant_fgm(template_path):
+            raise ValueError(
+                "%s cannot be a variant template: it has no %s attribute. Pick a "
+                "<species>_variant_NN_NN.fgm." % (os.path.basename(template_path),
+                                                   fgm_io.VARIANT_MARKER_ATTR))
+        if not self._may_replace(self.window.scroll):
+            return None
         self.template_path = template_path
         self.window.load_model(VariantModel.template(), None)
         species, _sex = fgm_io.species_sex_from_filename(template_path)
         self.select_species(species)
         self.window.statusBar().showMessage(
-            "new variant from template %s - use Save As" % os.path.basename(template_path))
+            "new variant from template %s - fields reset to defaults; the template supplies the "
+            "shader, textures and hidden attributes. Use Save As." % os.path.basename(template_path))
 
-    def do_save(self, path):
-        """Write the model to `path`. Uses the template copy path when this is a New that has never
-        been saved, so the output is a complete FGM rather than a patch onto nothing."""
-        # An .fgm is ~144 attributes; the editor only owns ~30 of them. So writing to a path that
-        # does not exist yet must START from a real FGM (the template, or the file we opened) and
-        # write the model onto a copy -- `save_fgm` alone edits a file in place and fails outright
-        # on a new path. That is what broke Save As for anything except "New from template".
+    def do_save(self):
+        """Save the open document over its own file. A never-saved New has no file: use Save As."""
+        path = self.window.current_path
+        if self.template_path or not path:
+            raise ValueError("this variant has not been saved yet -- use Save As")
+        return self._write(path, source=path)
+
+    def do_save_as(self, path):
+        """Write the model to `path`, built from the OPENED file (or the New template).
+
+        Always built from the source, even when `path` already exists: editing the destination
+        instead carried ITS hidden attributes into the output, silently combining two FGMs.
+        """
         source = self.template_path or self.window.current_path
-        if not os.path.isfile(path):
-            if not source or not os.path.isfile(source):
-                raise ValueError(
-                    "cannot create %s from nothing -- open a variant .fgm first (or use "
-                    "File > New from template), so its other ~110 attributes can be carried over."
-                    % os.path.basename(path))
-            fgm_io.save_fgm_from_template(self.window.model, source, path)
-        else:
-            fgm_io.save_fgm(self.window.model, path)
+        if not source or not os.path.isfile(source):
+            raise ValueError(
+                "cannot create %s from nothing -- open a variant .fgm first (or use "
+                "File > New from template), so its other ~110 attributes can be carried over."
+                % os.path.basename(path))
+        return self._write(path, source=source)
+
+    def _write(self, path, source):
+        """Atomic, verified write (see fgm_io.save_fgm). State changes only after it succeeds."""
+        path = os.path.abspath(path)
+        fgm_io.save_fgm(self.window.model, path, source=source)
         self.template_path = None
         self.window.current_path = path
-        self.window.setWindowTitle("JWE3 Variant Editor - %s" % os.path.basename(path))
+        self.window.variant_doc.mark_saved()
+        self.window._update_title()
         self.window.statusBar().showMessage("saved %s" % path)
         return path
+
+    def _may_replace(self, tab):
+        """Ask about unsaved work in the document `tab` holds. False = the user kept it."""
+        ok = self.window.resolve_unsaved([self.window._entry(tab)])
+        if not ok:
+            self.window.statusBar().showMessage("cancelled - unsaved changes kept")
+        return ok
+
+    def save_variant_interactive(self):
+        """Save the variant for an unsaved-work prompt: Save, or Save As when it has no file.
+
+        True only if it was actually written -- a failed or cancelled save must cancel whatever
+        was about to discard the document.
+        """
+        if self.window.current_path and not self.template_path:
+            return self._guard(self.do_save) is not None
+        return self.on_save_as()
 
     def do_build(self):
         """Build+assign the layer material onto the imported Blender mesh named in the UI."""
@@ -200,30 +259,120 @@ class EditorController:
         # Textures follow the MODEL, not the .fgm: previewing a Spinosaurus variant on a Baryonyx
         # must use Baryonyx masks. The object's own species wins over the dropdown when we
         # recognise it; the dropdown is the fallback for meshes we can't identify by name.
-        species = (species_from_object_name(object_name)
-                   or self.window.species_combo.currentText().strip())
-        sex = sex_from_object_name(object_name) or self._current_sex()
+        species, sex, _how = self.preview_target()
         fgm_species = fgm_io.species_sex_from_filename(self.window.current_path or "")[0]
         try:
-            mask_dir, mask_prefix, layers_json = assets_for(
-                species, sex, fgm_path=self.window.current_path, fgm_species=fgm_species)
+            res = resolve_assets(species, sex, fgm_path=self.window.current_path,
+                                 fgm_species=fgm_species)
         except AssetError as e:
             self.window.statusBar().showMessage(str(e).split("\n")[0])
+            self.refresh_preview_info()
             return False
-        vs = getattr(self, "variantset", None)
+        vs, skin_problem = self.skin_for(species)
         ok = self.bridge.build_material(
-            object_name, mask_dir, mask_prefix, layers_json,
+            object_name, res["mask_dir"], res["mask_prefix"], res["layers_json"],
             base_diffuse=(vs or {}).get("base_diffuse"),
             skin_name=(os.path.basename((vs or {}).get("path", "")) or None))
         if ok:
+            self.built = {"object": object_name, "species": species, "sex": sex,
+                          "skin": (vs or {}).get("path"), **res}
             skin = ("  skin %s" % os.path.basename(vs["path"])) if vs else ""
-            self.window.statusBar().showMessage(
-                "material built on %r%s - grading..." % (object_name, skin))
             self.window._push_now()
-        else:
+            # AFTER the push, which writes its own status: a skin that was withheld must stay
+            # on screen, not be replaced by "preview updated".
             self.window.statusBar().showMessage(
-                "build failed - is %r the imported mesh object's name?" % object_name)
+                "material built on %r%s%s" % (
+                    object_name, skin, ("   " + skin_problem) if skin_problem else ""))
+        else:
+            error = getattr(self.bridge, "last_error", None)
+            self.window.statusBar().showMessage(
+                "build failed - %s" % (error or "is %r the imported mesh object's name?" % object_name))
+        self.refresh_preview_info()
         return ok
+
+    # -- preview provenance: which mesh, masks, LayerJSON and skin ----------------------------
+    def preview_target(self):
+        """(species, sex, how) of the mesh being previewed. `how` says where the species came from.
+
+        The mesh's own name wins -- textures follow the MODEL -- and the Species dropdown is the
+        fallback for a mesh whose name identifies nothing.
+        """
+        object_name = self.window.object_name_edit.text()
+        from_name = species_from_object_name(object_name)
+        species = from_name or self.window.species_combo.currentText().strip() or None
+        sex = sex_from_object_name(object_name) or self._current_sex()
+        how = "from the mesh name" if from_name else ("from the Species box" if species else "unknown")
+        return species, sex, how
+
+    def skin_for(self, species):
+        """(variantset or None, problem or None): the skin to apply to a `species` mesh.
+
+        A skin whose species is UNKNOWN is not applied -- compatibility is never assumed from a
+        filename that did not parse -- and a skin for ANOTHER species is cleared, with a message.
+        """
+        vs = getattr(self, "variantset", None)
+        if not vs:
+            return None, None
+        name = os.path.basename(vs.get("path", ""))
+        skin_species = vs.get("species")
+        if not skin_species:
+            return None, "skin %s NOT applied: cannot tell which species it is for" % name
+        match = masks_match_species(skin_species, species)
+        if match is None:
+            return None, "skin %s NOT applied: the mesh species is unknown" % name
+        if not match:
+            self.variantset = None
+            return None, "skin %s is for %s, not %s -- cleared" % (name, skin_species, species)
+        return vs, None
+
+    def do_clear_skin(self):
+        had = getattr(self, "variantset", None)
+        self.variantset = None
+        self.refresh_preview_info()
+        self.window.statusBar().showMessage(
+            "skin cleared%s" % (" - press Build to rebuild without it" if had else ""))
+
+    def on_species_changed(self, _text=None):
+        """A skin never silently survives a change to a different species."""
+        species, _sex, _how = self.preview_target()
+        vs = getattr(self, "variantset", None)
+        if vs and vs.get("species") and species and not masks_match_species(vs["species"], species):
+            self.variantset = None
+            self.window.statusBar().showMessage(
+                "skin %s is for %s, not %s -- cleared"
+                % (os.path.basename(vs.get("path", "")), vs["species"], species))
+        self.refresh_preview_info()
+
+    def refresh_preview_info(self):
+        """Fill the preview panel's provenance rows. Resolves without generating anything."""
+        w = self.window
+        if not hasattr(w, "set_preview_info"):
+            return
+        species, sex, how = self.preview_target()
+        target = "%s  -  %s%s (%s)" % (
+            w.object_name_edit.text() or "(no object)", species or "unknown species",
+            "/" + sex if sex else "", how)
+        fgm_species = fgm_io.species_sex_from_filename(w.current_path or "")[0]
+        masks_ok = False
+        try:
+            res = resolve_assets(species, sex, fgm_path=w.current_path, fgm_species=fgm_species,
+                                 allow_generate=False)
+            masks = "%s  [%s]" % (res["mask_prefix"], res["mask_source"])
+            masks_ok = True
+        except AssetError as e:
+            masks = str(e).split("\n")[0]
+        except Exception as e:
+            masks = "lookup failed: %s" % e
+        vs = getattr(self, "variantset", None)
+        if not vs:
+            skin = "none (species base diffuse)"
+        else:
+            skin = "%s  (%s)" % (os.path.basename(vs.get("path", "")),
+                                 vs.get("species") or "species UNKNOWN - will not be applied")
+        built = getattr(self, "built", None)
+        if built and built.get("object") != w.object_name_edit.text():
+            target += "   [last built on %r - press Build]" % built["object"]
+        w.set_preview_info(target, masks, masks_ok, skin, bool(vs))
 
     def on_material_fgm_changed(self, material):
         self._guard(self.do_material_fgm_preview, material)
@@ -445,12 +594,17 @@ class EditorController:
             self._guard(self.do_new, path)
 
     def on_save(self):
-        if self.window.current_path and not self.template_path:
-            self._guard(self.do_save, self.window.current_path)
-        else:
-            self.on_save_as()
+        """File > Save / Ctrl+S: saves the ACTIVE tab's document."""
+        tab = self.window.tabs.currentWidget()
+        if tab is not self.window.scroll and hasattr(tab, "save"):
+            return bool(tab.save())
+        return self.save_variant_interactive()
 
     def on_save_as(self):
+        """File > Save As / Ctrl+Shift+S: the ACTIVE tab's document. True if written."""
+        tab = self.window.tabs.currentWidget()
+        if tab is not self.window.scroll and hasattr(tab, "save_as"):
+            return bool(tab.save_as())
         start = self._start_dir()
         if self.window.current_path:
             # offer a NEW name beside the original rather than the original itself, so the default
@@ -460,10 +614,10 @@ class EditorController:
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
             self.window, "Save variant .fgm as", start, "FGM files (*.fgm)")
         if not path:
-            return
+            return False
         if not os.path.splitext(path)[1]:
             path += ".fgm"          # the dialog does not add it when the user just types a name
-        self._guard(self.do_save, path)
+        return self._guard(self.do_save_as, path) is not None
 
     def on_build(self):
         self._guard(self.do_build)
@@ -559,8 +713,13 @@ def selftest():
             return True
         def push(self, model): self.pushes += 1; return True
 
+    def _no_prompt(_parent, label):
+        # A modal box in an offscreen selftest blocks forever; an unexpected prompt is a bug here.
+        raise AssertionError("unexpected unsaved-work prompt: %s" % label)
+
     fake = _FakeBridge()
     window = VariantEditorWindow(bridge=fake)
+    window.ask_unsaved = _no_prompt
     ctl = EditorController(window, fake)
 
     # -- open a real shipped variant
@@ -568,7 +727,10 @@ def selftest():
         print("selftest ok (sample FGM not present on disk, skipped file I/O tests)")
         return
 
-    work = os.path.join(tempfile.gettempdir(), "variant_editor_test.fgm")
+    # The copy keeps a <species>_variant_ name: the editor infers species from the filename, and a
+    # generic temp name ("variant_editor_test.fgm") left the species dropdown on whatever came first.
+    scratch = tempfile.mkdtemp(prefix="variant_editor_")
+    work = os.path.join(scratch, os.path.basename(fgm_io.SAMPLE_FGM))
     shutil.copy(fgm_io.SAMPLE_FGM, work)
     model = ctl.do_open(work)
     assert model.seed == 36, model.seed                       # baryonyx_variant_01_00's real seed
@@ -578,7 +740,7 @@ def selftest():
     # -- edit + save + reload round-trip through the UI
     window.set_field("brightnessBase", 2.75)
     window.set_field("seed", 9)
-    ctl.do_save(work)
+    ctl.do_save()
     reloaded = fgm_io.load_fgm(work)
     assert reloaded.seed == 9, reloaded.seed
     assert abs(reloaded.brightnessBase - 2.75) < 1e-4, reloaded.brightnessBase
@@ -590,36 +752,36 @@ def selftest():
     # because save_fgm edits in place and cannot create a file -- so Save As only ever worked for
     # "New from template", and saving your own separate copy was impossible.
     ctl.do_open(work)
-    fresh_out = os.path.join(tempfile.gettempdir(), "variant_editor_saveas.fgm")
+    fresh_out = os.path.join(scratch, "baryonyx_variant_09_09.fgm")
     if os.path.isfile(fresh_out):
         os.remove(fresh_out)
     window.set_field("seed", 123)
-    ctl.do_save(fresh_out)
+    ctl.do_save_as(fresh_out)
     assert os.path.isfile(fresh_out), "Save As did not create the file"
     assert fgm_io.load_fgm(fresh_out).seed == 123
     assert window.current_path == fresh_out
     assert fgm_io.load_fgm(work).seed != 123, "Save As must not also write the original"
     # saving again (now that it exists) goes down the in-place path and still works
     window.set_field("seed", 124)
-    ctl.do_save(fresh_out)
+    ctl.do_save()
     assert fgm_io.load_fgm(fresh_out).seed == 124
     # with nothing open, creating a file from nothing is refused with a clear message
     blank = VariantEditorWindow(bridge=None)
     try:
-        EditorController(blank, None).do_save(os.path.join(tempfile.gettempdir(), "nope.fgm"))
+        EditorController(blank, None).do_save_as(os.path.join(scratch, "nope.fgm"))
     except ValueError as e:
         assert "open a variant" in str(e), str(e)
     else:
         raise AssertionError("saving with no source should be refused")
 
     # -- New from template -> Save As writes a complete, loadable FGM
-    out = os.path.join(tempfile.gettempdir(), "variant_editor_new.fgm")
+    out = os.path.join(scratch, "baryonyx_variant_09_10.fgm")
     if os.path.isfile(out):
         os.remove(out)
     ctl.do_new(fgm_io.SAMPLE_FGM)
     assert window.current_path is None and ctl.template_path == fgm_io.SAMPLE_FGM
     window.set_field("seed", 77)
-    ctl.do_save(out)
+    ctl.do_save_as(out)
     assert ctl.template_path is None and window.current_path == out
     fresh = fgm_io.load_fgm(out)
     assert fresh.seed == 77, fresh.seed
@@ -662,6 +824,7 @@ def selftest():
 
     ib = _ImportBridge(fgm_io.SAMPLE_FGM)
     w2 = VariantEditorWindow(bridge=ib)
+    w2.ask_unsaved = _no_prompt
     c2 = EditorController(w2, ib)
     assert w2._import_serial == 7, "must prime from the CURRENT serial, not replay old imports"
     w2._poll_blender()

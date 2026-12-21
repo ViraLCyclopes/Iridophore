@@ -30,8 +30,11 @@ PKG_NAME = "VariantEditor"
 # Anything not matched here is skipped, so a stray capture or a 45 MB texture dump can never be
 # swept into a release by accident.
 INCLUDE_EXT = (".py", ".json", ".md", ".txt")
-SKIP_DIRS = {"__pycache__", ".git", "Build", "PaletteJSON", "Generated"}
+# `diagnostics/` holds local shader experiments (renders, probe scenes): never part of a release.
+SKIP_DIRS = {"__pycache__", ".git", "Build", "PaletteJSON", "Generated", "diagnostics"}
 SKIP_FILES = {"build_addon.py"}
+#: Regression tests need the developer's extracted fixtures and are not runtime code.
+SKIP_PREFIXES = ("test_",)
 # Folders that ship EMPTY (their README only): the user supplies the game assets.
 EMPTY_ONLY = {"SwatchLibrary", "Textures"}
 
@@ -45,7 +48,8 @@ def files_to_ship(root=HERE):
         rel_dir = "" if rel_dir == "." else rel_dir
         top = rel_dir.split(os.sep)[0] if rel_dir else ""
         for name in sorted(filenames):
-            if name in SKIP_FILES or not name.lower().endswith(INCLUDE_EXT):
+            if (name in SKIP_FILES or name.startswith(SKIP_PREFIXES)
+                    or not name.lower().endswith(INCLUDE_EXT)):
                 continue
             if top in EMPTY_ONLY and not name.lower().endswith(".md"):
                 continue                     # keep the README, drop any assets the user put there
@@ -71,9 +75,16 @@ def selftest():
 
     # the pieces without which the add-on cannot work
     for required in ("__init__.py", "blender_listener.py", "preview_assets.py", "fgm_io.py",
-                     "coeff_store.py", "vendor/blender_layer_nodes.py", "vendor/_paths.py",
-                     "data/gradient_coefficients.json", "data/swatch_params.json"):
+                     "coeff_store.py", "vendor/blender_layer_nodes.py", "vendor/_paths.py", "bake_layers.py",
+                     "data/gradient_coefficients.json", "data/swatch_params.json",
+                     # runtime modules the editor and harvesting tools import
+                     "safe_write.py", "document_state.py", "coeff_table.py", "coeff_review.py",
+                     "Harvesting/capture_ledger.py", "Harvesting/sweep_install.py",
+                     "Harvesting/harvest_integrity.py"):
         assert PKG_NAME + "/" + required in arcs, "missing from the zip: " + required
+    assert not any("/diagnostics/" in a for a in arcs), "local diagnostics would ship"
+    assert not any(a.rsplit("/", 1)[-1].startswith("test_") for a in arcs), "tests would ship"
+    assert not any("superpowers" in a for a in arcs), "process documents would ship"
 
     # game assets must NEVER be shipped -- only the READMEs from those folders
     for src, arc in entries:
@@ -93,6 +104,22 @@ def selftest():
     with zipfile.ZipFile(path) as z:
         assert z.testzip() is None
         assert PKG_NAME + "/__init__.py" in z.namelist()
+        # The shipped modules must import from THE ZIP ALONE -- a module left out of the release
+        # imports fine from the source tree and only fails on the user's machine.
+        unpacked = tempfile.mkdtemp()
+        z.extractall(unpacked)
+    import subprocess
+    root = os.path.join(unpacked, PKG_NAME)
+    probe = ("import sys; sys.path[:0] = [%r, %r]; "
+             "import coeff_table, coeff_store, safe_write, preview_assets, coeff_review, "
+             "capture_ledger, sweep_install, harvest_integrity; print('imports ok')"
+             % (root, os.path.join(root, "Harvesting")))
+    # The normal config: cobra-tools is a genuine runtime requirement (coeff_store reaches it
+    # through the vendored readers), not something the release is expected to contain.
+    env = dict(os.environ, PYTHONPATH="")
+    res = subprocess.run([sys.executable, "-c", probe], cwd=unpacked, capture_output=True,
+                         text=True, env=env, timeout=120)
+    assert res.returncode == 0 and "imports ok" in res.stdout, res.stderr[-800:]
     print("selftest ok  (%d files, %.0f KB)" % (len(shipped), size / 1024))
 
 

@@ -24,8 +24,15 @@ DESIGN.
 Small Male/Juvenile OVLs (~0.15 MB) are valid hosts: verified to contain all twelve variant FGMs,
 and they pack in a fraction of the time a 2 MB Female takes.
 
-    python gen_seedsweep_v2.py            # build + install (backs up originals first)
-    python gen_seedsweep_v2.py --selftest # validate the plan, touch no game file
+INSTALLING goes through `sweep_install`: every file of every target OVL family is hashed and backed
+up, edits are made and re-verified on STAGED copies, and only then deployed, with a journal that
+`--restore` uses to put back exactly what was changed (and nothing that changed since).
+
+    python gen_seedsweep_v2.py --plan-only     # the inspectable plan: targets + family inventories
+    python gen_seedsweep_v2.py                 # stage, verify, deploy (journaled)
+    python gen_seedsweep_v2.py --with-females  # ...also each Male host's Female OVL, same run
+    python gen_seedsweep_v2.py --restore       # restore the journaled run
+    python gen_seedsweep_v2.py --selftest      # validate the plan, touch no game file
 """
 import json
 import logging
@@ -41,6 +48,7 @@ RESEARCH = _hpaths.PKG                                   # for the vendored modu
 KIT = os.environ.get("JWE3_BACKUP_DIR") or _hpaths.backup_root()
 
 import jwe3_config
+import sweep_install  # noqa: E402  (staging / journal / restore backend)
 REPO = jwe3_config.get("cobra_tools")
 GAME = "Jurassic World Evolution 3"
 
@@ -152,13 +160,30 @@ def held_seeds():
         return set(ep.by_seed())
 
 
-def enumerate_hosts():
-    """[(species, sex, realm, size)] for every dinosaur OVL, smallest first."""
+#: Realms hosts are drawn from. The game's folders are Air / Land / Shared / Water -- this used to
+#: list "Marine", which does not exist, so its intent (aquatic hosts) silently did nothing. Water
+#: hosts need a lagoon to spawn, so they stay opt-in: `--realms Land,Air,Water`.
+HOST_REALMS = ("Land", "Air")
+
+
+def realms():
+    """Realm folders that actually exist under the dinosaur folder."""
+    if not os.path.isdir(DINODIR):
+        return []
+    return sorted(d for d in os.listdir(DINODIR) if os.path.isdir(os.path.join(DINODIR, d)))
+
+
+def enumerate_hosts(host_realms=HOST_REALMS):
+    """[(species, sex, realm, size)] for every dinosaur OVL in `host_realms`, smallest first.
+
+    Sexless species (IndominusRex has no Female folder) simply contribute fewer rows: every path
+    is checked, none is assumed.
+    """
     hosts = []
-    for realm in ("Land", "Air", "Marine"):
-        base = os.path.join(DINODIR, realm)
-        if not os.path.isdir(base):
+    for realm in realms():
+        if realm not in host_realms:
             continue
+        base = os.path.join(DINODIR, realm)
         for sp in sorted(os.listdir(base)):
             for sex in ("Female", "Male", "Juvenile"):
                 p = species_ovl(sp, sex, realm)
@@ -168,8 +193,30 @@ def enumerate_hosts():
     return hosts
 
 
-def plan(exclude=()):
-    """(seeds, hosts, fingerprints) or raises. Never touches a game file.
+def parse_seed_range(text):
+    """"64-127" or "12" -> (lo, hi), validated against the seed field's 0..255."""
+    parts = [x.strip() for x in str(text).split("-")]
+    if len(parts) == 1:
+        parts = parts * 2
+    if len(parts) != 2 or not all(x.isdigit() for x in parts):
+        raise ValueError("seed range must look like 64-127, got %r" % text)
+    lo, hi = int(parts[0]), int(parts[1])
+    if not 0 <= lo <= hi <= 255:
+        raise ValueError("seed range must lie within 0-255 with lo <= hi, got %r" % text)
+    return lo, hi
+
+
+def plan_batch(exclude=(), host_realms=HOST_REALMS, seed_range=(SEED_LO, SEED_HI), batch=None):
+    """The next batch of a sweep. Never touches a game file.
+
+    Returns {"seeds", "hosts", "fingerprints", "wanted", "remaining", "capacity"}: `wanted` is every
+    unheld seed in `seed_range`, `seeds` the ones this batch stages (the lowest first), `remaining`
+    how many are left for later batches, and `capacity` how many one batch CAN stage -- the number
+    of distinct host species left after exclusions, capped by the shipped fingerprint count.
+
+    An empty `wanted` is a normal answer ("everything in range is held"), not an error. The old
+    planner refused outright when the range held more seeds than there were hosts, which made
+    anything beyond the first 64 seeds unreachable.
 
     `exclude` drops host SPECIES by name -- for re-staging a seed that produced nothing on its last
     host, where reusing that host would just repeat the result.
@@ -178,213 +225,319 @@ def plan(exclude=()):
     coefficient table, so every seed the user has actually harvested was invisible here and the
     planner re-staged it pass after pass. Measured 2026-08-07: `by_seed` reported 110 seeds against
     coeff_store's 124, and of the 14 seeds it wanted to stage across 0..63 only TWO (0 and 59) were
-    genuinely missing -- a capture session spent re-banking twelve seeds already in the store. It is
-    also why the plan looked frozen: it cannot see the thing that should change it.
+    genuinely missing.
     """
+    lo, hi = seed_range
+    if not 0 <= lo <= hi <= 255:
+        raise ValueError("seed range must lie within 0-255, got %r" % (seed_range,))
     held = held_seeds()
-    seeds = sorted(set(range(SEED_LO, SEED_HI + 1)) - held)
-    hosts = [h for h in enumerate_hosts() if h[0] not in set(exclude)]
-    fps = json.load(open(FINGERPRINTS))
-    if len(hosts) < len(seeds):
-        raise RuntimeError(f"only {len(hosts)} host OVLs for {len(seeds)} seeds")
-    if len(fps) < len(seeds):
-        raise RuntimeError(f"only {len(fps)} fingerprints for {len(seeds)} seeds")
-    # the template species itself must not be a host, or we would overwrite our own template source
-    hosts = [h for h in hosts if h[0] != TEMPLATE_SPECIES]
-    return seeds, hosts[:len(seeds)], fps[:len(seeds)]
+    wanted = sorted(set(range(lo, hi + 1)) - held)
+    # the template species itself must not be a host, or we would overwrite our own template
+    # source -- and exclusions come BEFORE the capacity count, or it counts hosts it then drops
+    hosts = [h for h in enumerate_hosts(host_realms)
+             if h[0] not in set(exclude) and h[0] != TEMPLATE_SPECIES]
+    # one seed per SPECIES: two sexes of one species would put two seeds on one species' material
+    seen, unique = set(), []
+    for h in hosts:
+        if h[0] not in seen:
+            seen.add(h[0])
+            unique.append(h)
+    with open(FINGERPRINTS, encoding="utf-8") as fh:
+        fps = json.load(fh)
+    capacity = min(len(unique), len(fps))
+    size = capacity if batch is None else max(0, min(int(batch), capacity))
+    if wanted and size == 0:
+        raise RuntimeError("no host capacity: %d host species and %d fingerprints after exclusions"
+                           % (len(unique), len(fps)))
+    seeds = wanted[:size]
+    return {"seeds": seeds, "hosts": unique[:len(seeds)], "fingerprints": fps[:len(seeds)],
+            "wanted": wanted, "remaining": len(wanted) - len(seeds), "capacity": capacity}
 
 
-def main(exclude=()):
-    seeds, hosts, fps = plan(exclude)
+def plan(exclude=(), host_realms=HOST_REALMS, seed_range=(SEED_LO, SEED_HI), batch=None):
+    """(seeds, hosts, fingerprints) for the next batch -- see `plan_batch`."""
+    b = plan_batch(exclude, host_realms, seed_range, batch)
+    return b["seeds"], b["hosts"], b["fingerprints"]
+
+
+def build_targets(seeds, hosts, fps, with_females=False):
+    """Install targets for `sweep_install`: one per host OVL, plus optional Female companions.
+
+    WHY FEMALES. For some species the MALE renders the FEMALE's shared variant FGM (Dilophosaurus),
+    so editing only the Male OVL has no visible effect. `--with-females` stages the Female OVL of
+    each Male host with the SAME seed and fingerprint in the same run, so both resolve to one
+    consistent material instead of being staged by a second, separately-restored pass.
+    """
+    targets = []
+    keys = set()
+    for seed, (sp, sex, realm, _sz), fp in zip(seeds, hosts, fps):
+        meta = {"species": sp, "sex": sex, "realm": realm, "seed": int(seed),
+                "fingerprint": [float(x) for x in fp]}
+        targets.append({"key": f"{sp}_{sex}", "ovl": species_ovl(sp, sex, realm), "meta": meta})
+        keys.add(f"{sp}_{sex}")
+    if with_females:
+        for t in list(targets):
+            m = t["meta"]
+            fem = species_ovl(m["species"], "Female", m["realm"])
+            key = f"{m['species']}_Female"
+            if m["sex"] != "Female" and key not in keys and os.path.isfile(fem):
+                targets.append({"key": key, "ovl": fem, "meta": dict(m, sex="Female")})
+                keys.add(key)
+    return targets
+
+
+def seed_row(ovl_name, meta, template):
+    """One row of `seedsweep_seeds.json` -- the capture-identification table for a staged host.
+
+    A DICT per host, not a bare seed number: `harvest_blocks` identifies a captured block by these
+    f16 fingerprint fields, and `harvest_state` reads the seeds back out of `u_globalPaletteSeed`.
+    """
+    fp = meta["fingerprint"]
+    return {
+        "ovl": ovl_name, "fgm": f"{meta['species'].lower()}_variant_01_00.fgm",
+        "u_globalColourBrightnessBase": fp[0],
+        "u_globalColourBrightnessPalette": fp[1],
+        "u_globalColourSaturationBase": fp[2],
+        "u_globalColourSaturationPalette": fp[3],
+        "u_globalColourRotationOffsetBase": float(template["u_globalColourRotationOffsetBase"][0]),
+        "u_globalColourRotationOffsetPalette": float(template["u_globalColourRotationOffsetPalette"][0]),
+        "u_globalPaletteSeed": meta["seed"],
+        "u_globalPaletteMaximumComplexity": int(round(template["u_globalPaletteMaximumComplexity"][0])),
+        "u_instancePaletteOffset": float(template["u_instancePaletteOffset"][0]),
+        "u_instancePaletteScale": float(template["u_instancePaletteScale"][0]),
+        "u_instancePaletteStrength": float(template["u_instancePaletteStrength"][0]),
+        "u_globalKeyType": 0,
+    }
+
+
+def _cobra_identity():
+    head = None
+    try:
+        import subprocess
+        head = subprocess.run(["git", "-C", REPO, "rev-parse", "HEAD"], capture_output=True,
+                              text=True, timeout=10).stdout.strip() or None
+    except Exception:
+        pass
+    return {"cobra_tools": REPO, "cobra_head": head, "game_dir": jwe3_config.get("game_dir"),
+            "dino_dir": DINODIR}
+
+
+def _game_running():
+    import harvest_state
+    return harvest_state.game_is_running()
+
+
+def journal_path():
+    return os.environ.get("JWE3_SWEEP_JOURNAL") or sweep_install.default_journal()
+
+
+def main(exclude=(), with_females=False, host_realms=HOST_REALMS, plan_only=False,
+         seed_range=(SEED_LO, SEED_HI), batch=None):
+    """Plan, stage, verify and deploy one sweep batch through `sweep_install`."""
+    b = plan_batch(exclude, host_realms, seed_range, batch)
+    seeds, hosts, fps = b["seeds"], b["hosts"], b["fingerprints"]
+    if not seeds:
+        print("nothing to stage: every seed in %d..%d is already held" % seed_range)
+        return 0
+    targets = build_targets(seeds, hosts, fps, with_females)
+    families = sweep_install.plan_families(targets)
+    print(f"plan: {len(seeds)} seeds {seeds[0]}..{seeds[-1]} onto {len(targets)} OVL families "
+          f"(range {seed_range[0]}-{seed_range[1]}: {len(b['wanted'])} unheld, "
+          f"{b['remaining']} left for later batches; one batch holds up to {b['capacity']})")
+    for fam in families:
+        m = fam["meta"]
+        print("  seed %3d -> %-28s %d files (%s)" % (
+            m["seed"], fam["key"], len(fam["pristine"]),
+            ", ".join(sorted(os.path.splitext(n)[1] or n for n in fam["pristine"]))))
+    if plan_only:
+        print(json.dumps({"targets": targets, "families": families}, indent=1))
+        return 0
+
     Config, OvlFile = _cobra()
-
     tovl = open_ovl(species_ovl(TEMPLATE_SPECIES, "Female", TEMPLATE_REALM), Config, OvlFile)
     tl = [l for n, l in variant_loaders(tovl) if n.endswith(TEMPLATE_VARIANT)]
     if not tl:
         sys.exit("template variant not found")
     template = param_dict(tl[0])
     print(f"template: {TEMPLATE_SPECIES} {TEMPLATE_VARIANT}, {len(template)} params")
-    print(f"staging {len(seeds)} consecutive seeds {seeds[0]}..{seeds[-1]} onto {len(hosts)} hosts\n")
 
-    stamp = time.strftime("%Y%m%d_%H%M%S")
-    backup = os.path.join(KIT, "Backup_SeedSweepV2_" + stamp)
-    os.makedirs(backup, exist_ok=True)
-
-    manifest = {"template": [TEMPLATE_SPECIES, TEMPLATE_VARIANT], "backup": backup, "hosts": []}
-    seed_rows = []
-    for seed, (sp, sex, realm, _sz), fp in zip(seeds, hosts, fps):
-        live = species_ovl(sp, sex, realm)
-        bak = os.path.join(backup, f"{sp}_{sex}.ovl")
-        shutil.copy2(live, bak)                       # back up BEFORE modifying
-
-        ovl = open_ovl(live, Config, OvlFile)
+    def edit(staged_ovl, meta):
+        ovl = open_ovl(staged_ovl, Config, OvlFile)
         vls = variant_loaders(ovl)
         # Most species have 12 variant FGMs; a few (Velociraptor, Coelophysis, ...) have 24 across
         # two cosmetic sets. Apply the seed to ALL of them -- whichever one the game surfaces then
-        # carries it. Only bail if a host has fewer than 12, which would mean a malformed OVL.
+        # carries it. Fewer than 12 means the variants live elsewhere (a Female whose Male owns
+        # them), so the family is skipped rather than failing the whole run.
         if len(vls) < 12:
-            print(f"  SKIP {sp} {sex}: only {len(vls)} variants")
-            continue
+            raise sweep_install.SkipFamily(f"only {len(vls)} variant FGMs")
+        meta["variant_count"] = len(vls)
         for _n, l in vls:
-            apply(l, seed, template, fp)
-        ovl.save(live, commands={"update_aux": True})
+            apply(l, meta["seed"], template, meta["fingerprint"])
+        ovl.save(staged_ovl, commands={"update_aux": True})
 
-        manifest["hosts"].append({"species": sp, "sex": sex, "realm": realm,
-                                  "seed": seed, "fingerprint": [float(x) for x in fp],
-                                  "ovl": live, "backup": bak})
-        seed_rows.append({
-            "ovl": f"{sp}_{sex}.ovl", "fgm": f"{sp.lower()}_variant_01_00.fgm",
-            "u_globalColourBrightnessBase": float(fp[0]),
-            "u_globalColourBrightnessPalette": float(fp[1]),
-            "u_globalColourSaturationBase": float(fp[2]),
-            "u_globalColourSaturationPalette": float(fp[3]),
-            "u_globalColourRotationOffsetBase": float(template["u_globalColourRotationOffsetBase"][0]),
-            "u_globalColourRotationOffsetPalette": float(template["u_globalColourRotationOffsetPalette"][0]),
-            "u_globalPaletteSeed": int(seed),
-            "u_globalPaletteMaximumComplexity": int(round(template["u_globalPaletteMaximumComplexity"][0])),
-            "u_instancePaletteOffset": float(template["u_instancePaletteOffset"][0]),
-            "u_instancePaletteScale": float(template["u_instancePaletteScale"][0]),
-            "u_instancePaletteStrength": float(template["u_instancePaletteStrength"][0]),
-            "u_globalKeyType": 0,
-        })
-        print(f"  seed {seed:>3} -> {sp} {sex}  ({realm})")
+    def verify(staged_ovl, meta):
+        """Reopen the SAVED staged copy and check every variant carries exactly what was written."""
+        vls = variant_loaders(open_ovl(staged_ovl, Config, OvlFile))
+        if len(vls) != meta.get("variant_count"):
+            print(f"  VERIFY {meta['species']} {meta['sex']}: {len(vls)} variants after save, "
+                  f"{meta.get('variant_count')} before")
+            return False
+        want = dict(zip(FINGERPRINT_FIELDS, meta["fingerprint"]))
+        for name, l in vls:
+            p = param_dict(l)
+            if int(round(p["u_globalPaletteSeed"][0])) != meta["seed"]:
+                print(f"  VERIFY {name}: seed {p['u_globalPaletteSeed'][0]} != {meta['seed']}")
+                return False
+            for field, value in want.items():
+                if struct.pack("<f", p[field][0]) != struct.pack("<f", value):
+                    print(f"  VERIFY {name}: {field} {p[field][0]} != {value}")
+                    return False
+        return True
 
-    # verify every seed read back from the live file
-    print("\nverifying...")
-    ok = True
-    for h in manifest["hosts"]:
-        ovl = open_ovl(h["ovl"], Config, OvlFile)
-        got = {int(round(param_dict(l)["u_globalPaletteSeed"][0])) for _n, l in variant_loaders(ovl)}
-        if got != {h["seed"]}:
-            print(f"  MISMATCH {h['species']} {h['sex']}: wrote {h['seed']}, read {sorted(got)}")
-            ok = False
-    print("  all seeds verified" if ok else "  VERIFICATION FAILED")
+    # The GUI cancels an install by creating this file; the backend only looks at it between
+    # families and before deployment (see sweep_install.run_install).
+    cancel_file = os.environ.get("JWE3_SWEEP_CANCEL_FILE")
+    try:
+        journal = sweep_install.run_install(
+            targets, edit, verify, journal_path=journal_path(), work_root=KIT,
+            game_running=_game_running, identity=_cobra_identity(), log=print,
+            should_cancel=(lambda: os.path.exists(cancel_file)) if cancel_file else None)
+    except sweep_install.Cancelled as e:
+        print(f"CANCELLED: {e}")
+        return 6
+    except sweep_install.UnsafeState as e:
+        print(f"REFUSED (nothing was changed): {e}")
+        return 3
+    except sweep_install.InstallError as e:
+        print(f"INSTALL FAILED: {e}")
+        return 4
 
-    json.dump(manifest, open(MANIFEST, "w"), indent=1)
-    # Preserve this run's identity when a later run reuses the same fingerprints.
+    deployed = [f for f in journal["families"] if f["state"] == "deployed"]
+    manifest = {"template": [TEMPLATE_SPECIES, TEMPLATE_VARIANT], "journal": journal_path(),
+                "run_id": journal["run_id"], "backup": journal["backup_dir"], "hosts": []}
+    seed_rows = []
+    for fam in deployed:
+        m = fam["meta"]
+        manifest["hosts"].append({"species": m["species"], "sex": m["sex"], "realm": m["realm"],
+                                  "seed": m["seed"], "fingerprint": m["fingerprint"],
+                                  "ovl": os.path.join(fam["dir"], fam["ovl"]),
+                                  "backup": os.path.join(journal["backup_dir"], fam["key"])})
+        seed_rows.append(seed_row(fam["ovl"], m, template))
     import harvest_integrity
-    snapshot = os.path.join(backup, "seedsweep_seeds.json")
+    harvest_integrity.atomic_json(MANIFEST, manifest)
+    # Preserve this run's identity when a later run reuses the same fingerprints.
+    snapshot = os.path.join(os.path.dirname(journal["backup_dir"]), "seedsweep_seeds.json")
     harvest_integrity.atomic_json(snapshot, seed_rows)
-    json.dump(seed_rows, open(SEED_TABLE, "w"), indent=1)
-    print(f"capture association table -> {snapshot}")
-    print(f"\nmanifest   -> {MANIFEST}")
+    harvest_integrity.atomic_json(SEED_TABLE, seed_rows)
+    print(f"\ncapture association table -> {snapshot}")
+    print(f"manifest   -> {MANIFEST}")
     print(f"seed table -> {SEED_TABLE}  ({len(seed_rows)} rows)")
-    print(f"backup     -> {backup}")
-    if not ok:
-        sys.exit("do not capture against this build")
-    print(f"\n{len(seed_rows)} seeds staged. Spawn ONE animal of each host species, then capture.")
+    print(f"journal    -> {journal_path()}")
+    print(f"\n{len(deployed)} families deployed. Spawn ONE animal of each host species, then capture.")
     print("Restore afterwards with: python gen_seedsweep_v2.py --restore")
+    return 0
 
 
-def restore():
-    man = json.load(open(MANIFEST))
-    n = 0
-    for h in man["hosts"]:
-        if os.path.isfile(h["backup"]):
-            shutil.copy2(h["backup"], h["ovl"])
-            n += 1
-    print(f"restored {n} host OVLs from {man['backup']}")
+def restore(force=False):
+    """Restore the journaled run. Files changed after the sweep are reported, not overwritten."""
+    try:
+        report = sweep_install.restore(journal_path=journal_path(), game_running=_game_running,
+                                       force=force)
+    except sweep_install.UnsafeState as e:
+        print(f"REFUSED: {e}")
+        return 3
+    if report["state"] is None:
+        print("no journaled sweep run. For backups made before the journal existed, use "
+              "restore_seedsweep_all.py (legacy, .ovl-only).")
+        return 0
+    print(f"restored {len(report['restored'])} files, removed {len(report['removed'])} created "
+          f"files, {len(report['clean'])} already original; run state: {report['state']}")
+    for path, why in report["unresolved"]:
+        print(f"  UNRESOLVED {path}: {why}")
+    return 0 if not report["unresolved"] else 5
 
 
 def stage_females(only_missing=True):
-    """Stage the _Female OVL of each sweep species, with update_aux=True. GAME MUST BE CLOSED.
+    """Superseded: Female companions are now staged inside the install run (`--with-females`).
 
-    For species whose MALE renders the female material FGM (the male's variant_01 prefab references
-    the female's shared FGM -- Dilophosaurus is one), editing the _Male OVL has no visible effect.
-    Staging the _Female OVL fixes it, and spawning the base (female) species then renders the seed.
-
-    MUST use update_aux=True. `update_aux=False` avoids the running game's .aux lock and round-trips
-    fine through cobra-tools, but the GAME CRASHES on load -- the aux ends up inconsistent. So this
-    only works with the game closed. Verified the hard way 2026-07-25.
+    Staging them as a second pass is what left 29 modified Female OVLs unrecorded in the manifest,
+    and it cannot pass the journal's guard anyway: the first run is still deployed.
     """
-    Config, OvlFile = _cobra()
-    # confirm the game is closed by trying to open a Female aux for writing
-    man = json.load(open(MANIFEST))
-    males = [h for h in man["hosts"] if h["sex"] == "Male"]
-    # Same layered store `plan()` uses -- `export_palette.by_seed()` sees only the SHIPPED table, so
-    # `only_missing` was measuring against the wrong set and would re-stage seeds already banked.
-    held = held_seeds()
-    todo = [h for h in males if (not only_missing or h["seed"] not in held)]
-    print(f"staging {len(todo)} Female OVLs with update_aux=True (game MUST be closed)\n")
-
-    tovl = open_ovl(species_ovl(TEMPLATE_SPECIES, "Female", TEMPLATE_REALM), Config, OvlFile)
-    tmpl = param_dict([l for n, l in variant_loaders(tovl) if n.endswith(TEMPLATE_VARIANT)][0])
-    have = {(h["species"], "Female") for h in man["hosts"] if h["sex"] == "Female"}
-    staged, skipped = 0, []
-    for h in todo:
-        sp, realm, seed, fp = h["species"], h["realm"], h["seed"], h["fingerprint"]
-        if (sp, "Female") in have:
-            continue
-        fem = species_ovl(sp, "Female", realm)
-        if not os.path.isfile(fem):
-            skipped.append(sp + "(noF)")
-            continue
-        bak = os.path.join(man["backup"], f"{sp}_Female.ovl")
-        if not os.path.isfile(bak):
-            shutil.copy2(fem, bak)
-        try:
-            ovl = open_ovl(fem, Config, OvlFile)
-            vls = variant_loaders(ovl)
-            if len(vls) < 12:
-                skipped.append(f"{sp}({len(vls)}v)")   # variants live in the male OVL; male is right
-                continue
-            for _n, l in vls:
-                apply(l, seed, tmpl, fp)
-            ovl.save(fem, commands={"update_aux": True})
-            man["hosts"].append({"species": sp, "sex": "Female", "realm": realm, "seed": seed,
-                                 "fingerprint": fp, "ovl": fem, "backup": bak})
-            staged += 1
-            print(f"  seed {seed:>3} -> {sp} Female")
-        except PermissionError:
-            sys.exit(f"\nPERMISSION DENIED on {sp} -- the game is still running. Close it and retry.")
-        except Exception as e:
-            skipped.append(f"{sp}({type(e).__name__})")
-    json.dump(man, open(MANIFEST, "w"), indent=1)
-    print(f"\nstaged {staged} Female OVLs; skipped (male OVL is the right target for these): {skipped or 'none'}")
+    sys.exit("--females is superseded. Restore the current sweep, then re-install with "
+             "`python gen_seedsweep_v2.py --with-females` so Male and Female targets are "
+             "planned, backed up and restored as one run.")
 
 
 def selftest():
-    seeds, hosts, fps = plan()
-    assert seeds == sorted(seeds), "seeds must be sorted"
-    # The run must be genuinely contiguous once merged with what we hold -- against the SAME
-    # held-set the planner used, or this asserts something the planner never promised.
+    """Validate a plan against the real install and held table. Touches no game file."""
     held = held_seeds()
-    after = sorted(held | set(seeds))
-    run = cur = 1
-    for a, b in zip(after, after[1:]):
-        cur = cur + 1 if b == a + 1 else 1
-        run = max(run, cur)
-    assert run >= (SEED_HI - SEED_LO + 1), f"expected a run of {SEED_HI-SEED_LO+1}, got {run}"
-    assert len(hosts) == len(seeds) == len(fps), (len(hosts), len(seeds), len(fps))
-    assert len({(h[0], h[1]) for h in hosts}) == len(hosts), "duplicate host"
-    assert all(h[0] != TEMPLATE_SPECIES for h in hosts), "template species used as host"
-    # fingerprints must be internally distinct
-    def key(fp):
-        f16 = lambda x: struct.unpack("<H", struct.pack("<e", x))[0]
-        return (f16(fp[0]) | (f16(fp[1]) << 16), f16(fp[2]) | (f16(fp[3]) << 16))
-    assert len({key(f) for f in fps}) == len(fps), "duplicate fingerprint"
-    print(f"selftest ok - {len(seeds)} seeds {seeds[0]}..{seeds[-1]}, "
-          f"{len(hosts)} hosts, run after harvest {run}, "
-          f"{len(held) + len(seeds)}/256 held")
+    for rng in ((SEED_LO, SEED_HI), (0, 255)):
+        b = plan_batch(seed_range=rng)
+        seeds, hosts, fps = b["seeds"], b["hosts"], b["fingerprints"]
+        assert seeds == sorted(seeds), "seeds must be sorted"
+        assert not set(seeds) & held, "a held seed was staged"
+        assert all(rng[0] <= s <= rng[1] for s in seeds), (rng, seeds)
+        assert seeds == b["wanted"][:len(seeds)], "a batch must take the LOWEST unheld seeds"
+        assert len(seeds) + b["remaining"] == len(b["wanted"])
+        assert len(seeds) <= b["capacity"]
+        assert len(hosts) == len(seeds) == len(fps), (len(hosts), len(seeds), len(fps))
+        assert len({h[0] for h in hosts}) == len(hosts), "two seeds on one host species"
+        assert all(h[0] != TEMPLATE_SPECIES for h in hosts), "template species used as host"
+
+        def key(fp):
+            f16 = lambda x: struct.unpack("<H", struct.pack("<e", x))[0]
+            return (f16(fp[0]) | (f16(fp[1]) << 16), f16(fp[2]) | (f16(fp[3]) << 16))
+        assert len({key(f) for f in fps}) == len(fps), "duplicate fingerprint"
+    small = plan_batch(seed_range=(0, 255), batch=3)
+    assert len(small["seeds"]) == min(3, len(small["wanted"]))
+    for bad in ("300-310", "9-3", "x"):
+        try:
+            parse_seed_range(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted seed range %r" % bad)
+    assert parse_seed_range("64-127") == (64, 127) and parse_seed_range("5") == (5, 5)
+    full = plan_batch(seed_range=(0, 255))
+    print(f"selftest ok - next batch {len(full['seeds'])} seeds "
+          f"{full['seeds'][:1]}..{full['seeds'][-1:]}, {full['remaining']} more in 0-255, "
+          f"capacity {full['capacity']}, {len(held)}/256 held")
 
 
 if __name__ == "__main__":
-    if "--selftest" in sys.argv:
+    import argparse
+    ap = argparse.ArgumentParser(description="Plan, stage and install (or restore) a seed sweep.")
+    ap.add_argument("--selftest", action="store_true", help="validate the plan; touch no game file")
+    ap.add_argument("--plan-only", action="store_true",
+                    help="print the inspectable plan (targets + family inventories) and exit")
+    ap.add_argument("--restore", action="store_true", help="restore the journaled run")
+    ap.add_argument("--force", action="store_true",
+                    help="with --restore: also overwrite files changed AFTER the sweep")
+    ap.add_argument("--females", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--with-females", action="store_true",
+                    help="also stage the Female OVL of each Male host, in the same run")
+    ap.add_argument("--realms", default=",".join(HOST_REALMS),
+                    help="host realm folders, comma separated (default %(default)s)")
+    # --exclude Minmi,Lystrosaurus  -- re-stage a seed onto a DIFFERENT host. A seed that produced
+    # no usable block on its last host tells you nothing new from the same host, and host order is
+    # by OVL size, so without this the planner hands it straight back.
+    ap.add_argument("--exclude", default="", help="host species to skip, comma separated")
+    ap.add_argument("--seeds", default="%d-%d" % (SEED_LO, SEED_HI),
+                    help="seed range to work through, e.g. 64-127 (default %(default)s)")
+    ap.add_argument("--batch", type=int, default=None,
+                    help="stage at most this many seeds (default: as many as hosts allow)")
+    args = ap.parse_args()
+    if args.selftest:
         selftest()
-    elif "--restore" in sys.argv:
-        restore()
-    elif "--females" in sys.argv:
+    elif args.restore:
+        sys.exit(restore(force=args.force))
+    elif args.females:
         stage_females()
     else:
-        # --exclude Minmi,Lystrosaurus  -- re-stage a seed onto a DIFFERENT host. A seed that
-        # produced no usable block on its last host tells you nothing new from the same host, and
-        # host order is by OVL size, so without this the planner hands it straight back.
-        ex = ()
-        for i, a in enumerate(sys.argv):
-            if a == "--exclude" and i + 1 < len(sys.argv):
-                ex = tuple(s.strip() for s in sys.argv[i + 1].split(",") if s.strip())
-            elif a.startswith("--exclude="):
-                ex = tuple(s.strip() for s in a.split("=", 1)[1].split(",") if s.strip())
+        ex = tuple(x.strip() for x in args.exclude.split(",") if x.strip())
         if ex:
             print("excluding hosts: %s" % ", ".join(ex))
-        main(ex)
+        sys.exit(main(ex, with_females=args.with_females,
+                      host_realms=tuple(r.strip() for r in args.realms.split(",") if r.strip()),
+                      plan_only=args.plan_only, seed_range=parse_seed_range(args.seeds),
+                      batch=args.batch))

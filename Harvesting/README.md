@@ -37,7 +37,9 @@ missing: 208 seeds
 
 For a seed that isn't in the table the tool still shows the **correct overall colour** (the grade is
 known), it just can't show the **variation** — the preview falls back to a flat gradient and is
-labelled `gradient: approximate`. In game the colour is always correct; only the preview is limited.
+labelled `gradient: missing`. A seed captured at a different complexity is `reconstructed`; one with
+contradictory captures is `disputed` until reviewed. In game the colour is always correct; only the
+preview is limited.
 
 **These cannot be predicted.** The seed is hashed: ~10,000 combinations of nine standard hash/PRNG
 families were tested against all 48 known seeds and the best result was 3/48, which is pure chance.
@@ -86,18 +88,20 @@ python coeff_store.py --merge their_seeds.json
 
 ```
 merged their_seeds.json -> C:\Users\you\AppData\Local\JWE3VariantTools\gradient_coefficients.json
-  37 added, 0 updated, 88 rows total
+  37 added, 88 rows total
 palette coverage: 85/256 seeds harvested
 ```
 
 That's it. Notes:
 
-- **It's safe to re-run.** Merging is idempotent, and rows without real coefficients are rejected
-  rather than poisoning the table.
+- **It's safe to re-run.** Merging is idempotent. Every row goes through the same validation as
+  harvesting: a malformed row is **rejected with the reason printed**, and a row that contradicts one
+  you already hold is **quarantined, never overwritten** — the seed then shows `disputed` until you
+  review it with `python coeff_review.py`.
 - **It lands in *your* folder**, never inside the install — so updating or reinstalling the tool
   never loses your seeds.
 - **No restart needed.** If the editor is open it picks the new rows up on the next lookup; the
-  `gradient: approximate` badge flips to `exact` as soon as a seed is covered.
+  badge changes from `missing` to `measured` or `reconstructed` as soon as a seed is covered.
 - Your rows win over the bundled ones, so you can correct a bad row locally.
 
 ## Harvesting your own with RenderDoc
@@ -141,10 +145,15 @@ pip install numpy
 python gen_seedsweep_v2.py
 ```
 
-This writes an unharvested seed into ~53 different species' `_Male` OVLs, so one capture catches
-~53 seeds at once, and backs every file up first into `Backup_SeedSweepV2_<timestamp>\`.
+This stages the next batch of unharvested seeds — one per host species, up to 64 — so one capture
+catches many seeds at once. Choose the range with `--seeds 64-127` and the batch size with `--batch`;
+`--plan-only` prints every target and every file it would touch without changing anything.
 
-It prints which seed went to which species. Keep that output.
+Every file of every target OVL family (`.ovl`, `.aux`, `.ovs.*`) is hashed and backed up into
+`SweepRun_<timestamp>\backup\`; the seed is written into **staged copies**, which are re-opened and
+checked, and only then deployed. The run is journaled, so an interrupted install can be restored.
+
+It prints which seed went to which species. `spawn_list.py` reads it back at any time.
 
 ### 2. Find out which dinosaurs now carry a seed
 
@@ -242,21 +251,30 @@ needed.
 python harvest_blocks.py
 ```
 
-Scans every `.rdc` in `%TEMP%\RenderDoc`. To scan just the newest one:
+Scans the **pending** `.rdc` files in your capture folder (default `%TEMP%\RenderDoc`) — ones never
+scanned, changed since, or whose scan failed — and skips completed ones. To scan just one:
 
 ```
 python harvest_blocks.py frame14499
 ```
 
-(any substring of the capture filename). It prints each seed it recovers and merges them into
-`gradient_coefficients.json` — merges, never rebuilds, so a targeted scan can't delete earlier work.
+(any substring of the capture filename). Results go straight into **your** coefficient table
+(`%LOCALAPPDATA%\JWE3VariantTools\gradient_coefficients.json`) under a lock, so a second harvest or
+an import running at the same time cannot overwrite them. For every capture it prints how many
+coefficients were new, already held, disputed or ambiguous, or that it recovered nothing and why.
 
-### 6. Move them into your own table
+Nothing is saved from a scan that fails or is cancelled, and those captures stay pending. Captures
+scanned by an older scanner or table are skipped as *outdated*; add `--rescan` to rescan them.
+
+### 6. Check what you have
 
 ```
-python ..\coeff_store.py --merge ..\..\gradient_coefficients.json
 python ..\coeff_store.py --status
+python ..\coeff_review.py --audit
 ```
+
+Contradictory captures are never settled automatically. `coeff_review.py --show SEED` lists every
+recorded row with where it came from; `--resolve SEED --accept N --reason "why"` records a decision.
 
 ### 7. Restore your game files — game closed
 
@@ -264,9 +282,13 @@ python ..\coeff_store.py --status
 python restore_seedsweep_all.py --apply
 ```
 
-Run it without `--apply` first for a dry run. Use this rather than `gen_seedsweep_v2.py --restore`:
-the sweep's own restore only walks the manifest, and the manifest misses any `_Female` OVLs staged
-by `--females`, so it silently leaves those modified.
+Run it without `--apply` first for a dry run. It restores the journaled run from its recorded
+inventory: files still holding what the sweep deployed are put back, files it created are removed,
+and **anything changed since the sweep is reported and left alone**.
+
+Backups made by older versions saved only the `.ovl`. For those the restore says the companions
+cannot come back and skips files modified well after that sweep — a game update, which restoring
+would downgrade. Verify the game files with Steam after a legacy restore.
 
 ## Sharing yours back
 
@@ -343,8 +365,9 @@ buffer — so agreement is real evidence.
 python coeff_store.py --status
 ```
 
-Open a variant using that seed in the editor. The badge must read **`gradient: exact`** (green), not
-`approximate`. If the editor was already open, no restart is needed — the table reloads by itself.
+Open a variant using that seed in the editor. The badge must read **`gradient: measured`** (green)
+at that complexity, or `reconstructed` at another. If the editor was already open, no restart is
+needed — the table reloads by itself.
 
 ### 4. Does the preview match the game?
 
@@ -403,8 +426,10 @@ folder setting, or copy the `.rdc` there.
 **The harvest finds nothing in a capture** — the dinosaurs weren't being drawn in the captured frame.
 Get them on screen and capture again.
 
-**A seed still shows `approximate` after merging** — that seed genuinely isn't in the table.
-`python coeff_store.py --status` reports what's covered.
+**A seed still shows `missing` after merging** — that seed genuinely isn't in the table, or its rows
+were rejected (the merge prints why). `python coeff_store.py --status` reports what's covered.
+
+**A seed shows `disputed`** — two captures disagree about it. `python coeff_review.py --show SEED`.
 
 **RenderDoc crashes when opening a capture** — the harvester does *not* need RenderDoc to open
 anything (it byte-scans the `.rdc` directly), so this only blocks you if you wanted to look at the

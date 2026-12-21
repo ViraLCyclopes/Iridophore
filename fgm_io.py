@@ -267,16 +267,77 @@ def load_fgm(path: str) -> VariantModel:
     return model
 
 
-def save_fgm(model: VariantModel, path: str) -> None:
-    """
-    Save a VariantModel to an existing FGM file, overwriting attribute values in place.
+def owned_attribute_names():
+    """Every FGM attribute a VariantModel writes. Anything else must survive a save unchanged."""
+    names = set(ATTRIBUTE_MAP.values()) | {FUR_TINT_ATTR}
+    for prefix in (LAYER_COLOUR_WEIGHT_PREFIX, LAYER_SATURATION_PREFIX, LAYER_CONTRAST_PREFIX):
+        names |= {f"{prefix}{n}" for n in range(1, N_LAYERS + 1)}
+    return names
 
-    Args:
-        model: VariantModel with updated values
-        path: Absolute path to the .fgm file (must exist)
+
+def _same_model_values(a: VariantModel, b: VariantModel) -> list:
+    """Model fields on which two models disagree, compared at float32 precision (the FGM's)."""
+    import struct
+
+    def f32(v):
+        if isinstance(v, (list, tuple)):
+            return [f32(x) for x in v]
+        return struct.pack("<f", float(v))
+
+    fields = list(ATTRIBUTE_MAP) + ["layerColourWeights", "layerSaturation", "layerContrast",
+                                    "furTint"]
+    return [f for f in fields if f32(getattr(a, f)) != f32(getattr(b, f))]
+
+
+def save_fgm(model: VariantModel, path: str, source: str = None) -> None:
     """
+    Write a VariantModel to `path`, taking every attribute the model does not own from `source`.
+
+    `source` defaults to `path` itself (plain Save). For Save As it MUST be the opened file or the
+    template: building from the destination instead would carry the destination's hidden attributes
+    into the output -- the bug this signature exists to prevent.
+
+    The write is atomic and verified (see `safe_write`): the output is serialised to a sibling
+    temporary file, reloaded, checked to hold exactly the model's values and to differ from `source`
+    only in model-owned attributes, and only then moved over `path`. On any failure `path` is
+    untouched.
+    """
+    import safe_write
+
+    source = source or path
+    if not os.path.isfile(source):
+        raise FileNotFoundError("source FGM does not exist: %s" % source)
+    problem = _serialise_check(model)
+    if problem:
+        raise ValueError("model cannot be written: %s" % problem)
+
+    def write(tmp):
+        _write_model(model, source, tmp)
+
+    def validate(tmp):
+        back = load_fgm(tmp)
+        wrong = _same_model_values(model, back)
+        if wrong:
+            raise ValueError("saved FGM does not read back the edited values: %s" % wrong)
+        safe_write.require_only_changed(source, tmp, owned_attribute_names())
+
+    safe_write.atomic_write(path, write, validate)
+
+
+def _serialise_check(model: VariantModel):
+    """A short reason the model cannot be written faithfully, or None."""
+    if len(model.keyColour) != 3 or len(model.furTint) != 3:
+        return "keyColour and furTint must be RGB triples"
+    for name in ("layerColourWeights", "layerSaturation", "layerContrast"):
+        if len(getattr(model, name)) != N_LAYERS:
+            return "%s must hold %d values" % (name, N_LAYERS)
+    return None
+
+
+def _write_model(model: VariantModel, source: str, out_path: str) -> None:
+    """Parse `source`, apply the model's values, serialise to `out_path`. No validation."""
     ctx = FgmContext(loader=None)
-    h = FgmHeader.from_xml_file(path, ctx)
+    h = FgmHeader.from_xml_file(source, ctx)
 
     # Set game to avoid AttributeError in context_to_xml (quirk from plan)
     if not hasattr(ctx, 'game') or ctx.game is None:
@@ -320,27 +381,18 @@ def save_fgm(model: VariantModel, path: str) -> None:
         for j, v in enumerate(model.furTint):
             vals[name_to_idx[FUR_TINT_ATTR]].value[j] = float(v)
 
-    # Save the FGM file
-    with h.to_xml_file(h, path):
+    with h.to_xml_file(h, out_path):
         pass
 
 
 def save_fgm_from_template(model: VariantModel, template_fgm_path: str, out_path: str) -> None:
-    """
-    Save a VariantModel to a new FGM file by copying a template and writing model values.
+    """Write a VariantModel to `out_path`, built from `template_fgm_path` ("New from template").
 
-    Creates a brand-new .fgm file from a template (for "New from template" workflow).
-
-    Args:
-        model: VariantModel with values to write
-        template_fgm_path: Path to the template .fgm file (source, untouched)
-        out_path: Path where the new .fgm will be written
+    Kept for callers of the old name; identical to `save_fgm(model, out_path, source=template)`.
+    It no longer copies the template over `out_path` first -- a failure used to leave that copy
+    behind in place of whatever `out_path` held.
     """
-    import shutil
-    # Copy the template to the output location
-    shutil.copy(template_fgm_path, out_path)
-    # Write the model onto the output file
-    save_fgm(model, out_path)
+    save_fgm(model, out_path, source=template_fgm_path)
 
 
 def species_sex_from_filename(path: str) -> tuple:
@@ -363,12 +415,16 @@ def species_sex_from_filename(path: str) -> tuple:
     # Extract just the filename
     filename = os.path.basename(path).lower()
 
-    # Split on _variant_ to get the prefix
-    parts = filename.split("_variant_")
-    if not parts:
+    # The prefix before the first recognised role marker. `_variantset_` is tested before
+    # `_variant_` would ever be reached (it does not contain `_variant_`), so a cosmetic skin gets a
+    # real species -- it used to fall through and come back as "DeinosuchusVariantset01.fgm".
+    # A name with no marker is an UNKNOWN identity, (None, None), never the whole filename.
+    for marker in ("_variantset_", "_variant_", "_patternset_", "_pattern_"):
+        if marker in filename:
+            prefix = filename.split(marker, 1)[0]
+            break
+    else:
         return (None, None)
-
-    prefix = parts[0]  # e.g. "spinosaurus_female", "apatosaurus", "indominus_rex_female"
 
     tokens = [t for t in prefix.split("_") if t]
     if not tokens:
@@ -387,12 +443,17 @@ def species_sex_from_filename(path: str) -> tuple:
     return (species or None, sex)
 
 
-# Sample FGM for testing
+# Sample FGM for testing. Extracted loose files, never the game install itself (which holds OVLs).
+# The old default pointed at ovldata/Content0/Dinosaurs/Baryonyx/Female, which does not exist, so
+# the selftest printed "ok (sample FGM not present)" without testing a single save.
 _game_ovl = cfg.get("game_dir")
-SAMPLE_FGM = os.environ.get("JWE3_SAMPLE_FGM") or (
-    os.path.join(_game_ovl, "Content0", "Dinosaurs", "Baryonyx", "Female", "baryonyx_variant_01_00.fgm")
-    if _game_ovl else os.path.join(HERE, "Textures", "Baryonyx", "baryonyx_variant_01_00.fgm")
-)
+_SAMPLE_CANDIDATES = [
+    os.path.join(os.path.dirname(os.path.dirname(HERE)), "Base Game Dinos", "Baryonyx", "Female",
+                 "baryonyx_variant_01_00.fgm"),
+    os.path.join(HERE, "Textures", "Baryonyx", "baryonyx_variant_01_00.fgm"),
+]
+SAMPLE_FGM = os.environ.get("JWE3_SAMPLE_FGM") or next(
+    (p for p in _SAMPLE_CANDIDATES if os.path.isfile(p)), _SAMPLE_CANDIDATES[-1])
 
 
 def selftest():
@@ -414,6 +475,12 @@ def selftest():
     # a species literally called "male"/"female" is not a thing, but a lone sex token must not
     # swallow the whole name
     assert species_sex_from_filename("female_variant_01_00.fgm") == ("Female", None)
+    # cosmetic skins and patterns name their species too; an unmarked name is unknown, not garbage
+    assert species_sex_from_filename("deinosuchus_variantset_01.fgm") == ("Deinosuchus", None)
+    assert species_sex_from_filename("spinosaurus_female_variantset_02.fgm") == ("Spinosaurus", "Female")
+    assert species_sex_from_filename("baryonyx_pattern_01_00.fgm") == ("Baryonyx", None)
+    assert species_sex_from_filename("variant_editor_test.fgm") == (None, None)
+    assert species_sex_from_filename("baryonyx.fgm") == (None, None)
 
     # Test load/save round-trip
     import shutil

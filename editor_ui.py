@@ -31,6 +31,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import document_state  # noqa: E402
 import theme  # noqa: E402
 from variant_model import VariantModel  # noqa: E402
 
@@ -508,11 +509,18 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
         self.current_path = None
         self._loading = False   # suppresses model writes while widgets are refreshed
         self._rows = {}
+        self._drag_field = None  # the slider being dragged: its edits merge into one undo step
+        #: (parent, label) -> SAVE / DISCARD / CANCEL. Injectable so tests never open a modal box.
+        self.ask_unsaved = document_state.ask_save_discard_cancel
+        #: () -> bool, set by the controller: save the variant (with a dialog if it has no path)
+        self.save_variant = lambda: False
 
-        self.setWindowTitle("JWE3 Variant Editor")
         theme.apply(self)          # SpeciesGenerator palette; cascades to every child widget
+        self.variant_doc = document_state.DocumentState(
+            "variant", lambda: self.model.to_dict(), self._restore_variant, parent=self)
         self._build_menu()
         self._build_body()
+        self._build_documents()
 
         self._push_timer = QtCore.QTimer(self)
         self._push_timer.setSingleShot(True)
@@ -541,9 +549,11 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
         self.act_open.setShortcut(QtGui.QKeySequence.Open)
         self.act_new = menu.addAction("&New from template...")
         menu.addSeparator()
+        # Save and Save As act on the ACTIVE tab's document -- see variant_editor.on_save.
         self.act_save = menu.addAction("&Save")
         self.act_save.setShortcut(QtGui.QKeySequence.Save)
         self.act_save_as = menu.addAction("Save &As...")
+        self.act_save_as.setShortcut(QtGui.QKeySequence.SaveAs)
         menu.addSeparator()
         # Manual LayerJSON selection. Lookup matches on the metadata inside the files, but a
         # species whose name in the combo differs from anything on disk cannot be matched at all --
@@ -623,6 +633,94 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
 
         self.statusBar().showMessage("ready")
 
+    # -- documents: dirty state, undo, unsaved-work prompts ----------------------------------
+    def _build_documents(self):
+        """One undo history per tab, routed to whichever tab is active; modified markers."""
+        self._tab_titles = {self.scroll: "Variant"}
+        self.undo_group = QtWidgets.QUndoGroup(self)
+        self._doc_for_tab = {self.scroll: self.variant_doc}
+        for tab, title in ((getattr(self, "material_fgm_tab", None), "Material FGMs"),
+                           (getattr(self, "pattern_tab", None), "Pattern")):
+            if tab is not None:
+                self._tab_titles[tab] = title
+                self._doc_for_tab[tab] = tab.doc
+                tab.confirm_replace = lambda t=tab, n=title: self.resolve_unsaved([self._entry(t)])
+        for doc in self._doc_for_tab.values():
+            self.undo_group.addStack(doc.stack)
+            doc.changed.connect(self._refresh_modified)
+
+        menu = self.menuBar().addMenu("&Edit")
+        self.act_undo = self.undo_group.createUndoAction(self, "&Undo")
+        self.act_undo.setShortcut(QtGui.QKeySequence.Undo)
+        self.act_redo = self.undo_group.createRedoAction(self, "&Redo")
+        self.act_redo.setShortcut(QtGui.QKeySequence.Redo)
+        menu.addAction(self.act_undo)
+        menu.addAction(self.act_redo)
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+        self._on_tab_changed(self.tabs.currentIndex())
+        self._refresh_modified()
+
+    def _on_tab_changed(self, _index):
+        doc = self._doc_for_tab.get(self.tabs.currentWidget())
+        self.undo_group.setActiveStack(doc.stack if doc is not None else None)
+
+    def active_document(self):
+        """(tab widget, DocumentState) for the tab the user is looking at."""
+        tab = self.tabs.currentWidget()
+        return tab, self._doc_for_tab.get(tab)
+
+    def _entry(self, tab):
+        """(doc, label, save) for resolve_unsaved."""
+        if tab is self.scroll:
+            name = os.path.basename(self.current_path) if self.current_path else "untitled"
+            return self.variant_doc, "The variant (%s)" % name, self.save_variant
+        path = getattr(getattr(tab, "model", None), "path", None) or getattr(tab, "path", None)
+        name = os.path.basename(path) if path else "untitled"
+        return tab.doc, "The %s (%s)" % (self._tab_titles[tab].rstrip("s").lower(), name), tab.save
+
+    def documents(self):
+        return [self._entry(tab) for tab in self._doc_for_tab]
+
+    def resolve_unsaved(self, entries=None):
+        """Save/Discard/Cancel for each dirty document. True if the operation may go ahead."""
+        return document_state.resolve_unsaved(
+            self.documents() if entries is None else entries, self.ask_unsaved, self)
+
+    def _refresh_modified(self):
+        for tab, doc in self._doc_for_tab.items():
+            i = self.tabs.indexOf(tab)
+            if i >= 0:
+                self.tabs.setTabText(i, self._tab_titles[tab] + (" *" if doc.is_dirty() else ""))
+        self._update_title()
+
+    def _update_title(self):
+        name = os.path.basename(self.current_path) if self.current_path else None
+        self.setWindowTitle("JWE3 Variant Editor" + (" - %s" % name if name else "") + "[*]")
+        self.setWindowModified(any(d.is_dirty() for d in self._doc_for_tab.values()))
+
+    def closeEvent(self, event):
+        """Closing discards every tab's work: ask about each dirty one. Any Cancel keeps it open."""
+        if not self.resolve_unsaved():
+            event.ignore()
+            return
+        for t in (self._push_timer, self._poll_timer, getattr(self, "_pattern_push_timer", None)):
+            if t is not None:
+                t.stop()
+        event.accept()
+
+    def _restore_variant(self, state):
+        """Undo/redo target: put a whole model back and redraw."""
+        self.model = VariantModel.from_dict(state)
+        self.refresh_widgets()
+        self._schedule_push()
+
+    def _begin_drag(self, field):
+        self._drag_field = field
+
+    def _end_drag(self):
+        self._drag_field = None
+        self.variant_doc.seal()
+
     def _build_preview_box(self):
         box = QtWidgets.QGroupBox("Preview target")
         form = QtWidgets.QFormLayout(box)
@@ -670,6 +768,31 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
         _obj_lay.addWidget(self.object_name_edit, 1)
         _obj_lay.addWidget(self.from_selected_button)
         form.addRow("Blender object", _obj_row)
+
+        # PROVENANCE: what the next Build will actually use. Each of these used to be decided
+        # silently -- the texture folder answered for every species, and a skin opened for one
+        # species was applied to whatever mesh came next -- so they are shown before you build.
+        self.target_label = QtWidgets.QLabel("-")
+        self.target_label.setWordWrap(True)
+        form.addRow("Target", self.target_label)
+        self.masks_label = QtWidgets.QLabel("-")
+        self.masks_label.setWordWrap(True)
+        form.addRow("Masks", self.masks_label)
+        self.skin_label = QtWidgets.QLabel("none")
+        self.skin_label.setWordWrap(True)
+        self.skin_clear_button = QtWidgets.QPushButton("Clear skin")
+        self.skin_clear_button.setToolTip("Stop applying the cosmetic skin (variantset) on Build")
+        self.skin_clear_button.setEnabled(False)
+        _skin_row = QtWidgets.QWidget()
+        _skin_lay = QtWidgets.QHBoxLayout(_skin_row)
+        _skin_lay.setContentsMargins(0, 0, 0, 0)
+        _skin_lay.addWidget(self.skin_label, 1)
+        _skin_lay.addWidget(self.skin_clear_button)
+        form.addRow("Skin", _skin_row)
+        # A different object means the material that pushes re-grade is not on it: stop any pending
+        # push rather than grade the previous mesh with this document.
+        self.object_name_edit.textChanged.connect(lambda _t: self._push_timer.stop()
+                                                  if hasattr(self, "_push_timer") else None)
 
         self.follow_check = QtWidgets.QCheckBox("Follow Blender imports")
         self.follow_check.setChecked(True)
@@ -1218,6 +1341,8 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
             is_int = isinstance(getattr(template, field), int)
             row = _Row(field, label, lo, hi, is_int)
             row.valueChanged.connect(self._on_row_changed)
+            row.slider.sliderPressed.connect(lambda f=field: self._begin_drag(f))
+            row.slider.sliderReleased.connect(self._end_drag)
             self._rows[field] = row
             tip = TOOLTIPS.get(field)
             # On the LABEL as well as the row: the label is the wider hover target, and it is what
@@ -1252,6 +1377,8 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
             field = "layerColourWeights[%d]" % i
             row = _Row(field, "Layer %d" % (i + 1), 0.0, 1.0, False)
             row.valueChanged.connect(self._on_row_changed)
+            row.slider.sliderPressed.connect(lambda f=field: self._begin_drag(f))
+            row.slider.sliderReleased.connect(self._end_drag)
             self._rows[field] = row
             form.addRow("Layer %d" % (i + 1), row)
         outer.addWidget(self._layers_body)
@@ -1277,11 +1404,16 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
         self._refresh_texture()
 
     def load_model(self, model, path=None):
-        """Replace the edited model (used by File > Open / New) and refresh the whole window."""
+        """Replace the edited model (used by File > Open / New) and refresh the whole window.
+
+        A REPLACEMENT: the undo history is cleared and the new model becomes the saved baseline.
+        Callers that could discard edits must ask first (`resolve_unsaved`).
+        """
         self.model = model
         self.current_path = path
-        self.setWindowTitle("JWE3 Variant Editor" + (" - %s" % os.path.basename(path) if path else ""))
         self.refresh_widgets()
+        self.variant_doc.replaced()
+        self._update_title()
         self._schedule_push()
 
     def set_field(self, name, value):
@@ -1308,9 +1440,12 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
                 row.set_value(value)
             finally:
                 self._loading = False
-            self._write_field(name, row.value())
+            # The EXACT value, not row.value(): the spin box shows 3 decimals, and writing its
+            # display back rounded 0.12345 to 0.123 in the model -- and then into the saved file.
+            self._write_field(name, int(round(value)) if row.is_int else float(value))
         else:
             raise KeyError("unknown field %r" % name)
+        self.variant_doc.record("set %s" % name)
         self._refresh_badge()
         self._refresh_ramp()
         self._refresh_texture()
@@ -1328,6 +1463,8 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
         if self._loading:
             return
         self._write_field(field, value)
+        # one slider drag = one undo step; a typed value or an arrow click is its own step
+        self.variant_doc.record("edit %s" % field, merge=field if self._drag_field == field else None)
         if field in ("seed", "complexity"):
             self._refresh_badge()
         self._refresh_ramp()          # every field feeds the colour, so always
@@ -1350,6 +1487,7 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
             return
         # Only a real pick writes the model -- otherwise 8-bit QColor would quantise it.
         self.model.keyColour = [c.redF(), c.greenF(), c.blueF()]
+        self.variant_doc.record("key colour")
         self._refresh_colour_button()
         self._refresh_ramp()
         self._refresh_texture()
@@ -1357,21 +1495,45 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
 
     # -- badges ------------------------------------------------------------
     def _refresh_badge(self):
-        """Gradient exact/approximate badge -- exact only for harvested seeds."""
-        exact = self._gradient_exact(self.model.seed, self.model.complexity)
-        if exact is None:
-            self.badge_label.setText("gradient: unknown")
-            self.badge_label.setStyleSheet("color: %s;" % theme.COLOURS["text_muted"])
-            self.badge_label.setToolTip("could not load the harvested coefficient table")
-        elif exact:
-            self.badge_label.setText("gradient: exact")
-            self.badge_label.setStyleSheet("color: %s;" % theme.COLOURS["success"])
-            self.badge_label.setToolTip("this seed's coefficients are harvested; the preview matches the game")
+        """Gradient evidence badge: measured / reconstructed / missing / invalid / disputed.
+
+        Says only what the COEFFICIENTS are. Even a measured gradient does not promise the whole
+        preview matches the game -- masks, lighting and unmeasured shader terms still differ.
+        """
+        found = self._gradient_status(self.model.seed, self.model.complexity)
+        status = (found or {}).get("status")
+        note = (found or {}).get("uncertain")
+        caveat = ("\nThis describes the gradient coefficients only; masks, lighting and "
+                  "unmeasured shader terms can still differ from the game.")
+        if status == "measured":
+            text, colour = "gradient: measured", "success"
+            tip = "coefficients measured from a capture at this seed and complexity." + caveat
+        elif status == "reconstructed":
+            text, colour = "gradient: reconstructed", "warn"
+            tip = ("seed %d measured at complexity %s; frequencies rebuilt for complexity %d."
+                   % (self.model.seed, found.get("source_complexity"), self.model.complexity))
+            if note:
+                text += " (uncertain)"
+                tip += "\nUNCERTAIN: " + note
+            tip += caveat
+        elif status == "missing":
+            text, colour = "gradient: missing", "warn"
+            tip = ("no coefficients for this seed: the preview gradient is flat. In game the "
+                   "gradient is still there.")
+        elif status == "invalid":
+            text, colour = "gradient: invalid data", "error"
+            tip = "rows for this seed exist but fail validation and are not used." + (
+                "\n" + note if note else "")
+        elif status == "conflict":
+            text, colour = "gradient: disputed", "error"
+            tip = ("contradictory captures exist for this seed; the retained row is shown but is "
+                   "NOT confirmed. Review the quarantine in the harvest report.")
         else:
-            self.badge_label.setText("gradient: approximate")
-            self.badge_label.setStyleSheet("color: %s;" % theme.COLOURS["warn"])
-            self.badge_label.setToolTip("seed not harvested: the preview grade is exact but the "
-                                        "gradient is flat. In-game colour is still correct.")
+            text, colour = "gradient: unknown", "text_muted"
+            tip = "could not load the harvested coefficient table"
+        self.badge_label.setText(text)
+        self.badge_label.setStyleSheet("color: %s;" % theme.COLOURS[colour])
+        self.badge_label.setToolTip(tip)
 
     def _refresh_ramp(self):
         """Recompute the live colour ramp. Pure maths, no Blender, cheap enough to run per edit."""
@@ -1439,6 +1601,23 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
         except Exception:
             return None
 
+    @staticmethod
+    def _gradient_status(seed, complexity):
+        """`coeff_store.lookup` result, or None if the coefficient table can't be loaded."""
+        try:
+            from preview_bridge import PreviewBridge
+            return PreviewBridge.gradient_status(seed, complexity)
+        except Exception:
+            return None
+
+    def set_preview_info(self, target, masks, masks_ok, skin, has_skin):
+        """Fill the provenance rows (called by the controller, which owns the resolution)."""
+        self.target_label.setText(target)
+        self.masks_label.setText(masks)
+        self.masks_label.setStyleSheet("color: %s;" % theme.COLOURS["success" if masks_ok else "warn"])
+        self.skin_label.setText(skin)
+        self.skin_clear_button.setEnabled(bool(has_skin))
+
     def set_blender_connected(self, connected):
         self.blender_label.setText("Blender: connected" if connected else "Blender: not connected")
         self.blender_label.setStyleSheet(
@@ -1471,15 +1650,40 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
         self._push_timer.start()
 
     def _push_now(self):
+        """Re-grade the built material from the current model.
+
+        Pushes are TARGETED: the model always goes to the object the material was last built on,
+        and only while that is still the object named in the window. Timers fire later than the
+        edit that started them, and the model is read at fire time -- so the one way a push can be
+        stale is a changed target, which is refused here and again by the listener.
+        """
         if self.bridge is None:
             return
+        built = getattr(self.bridge, "_object", None)
+        target = self.object_name_edit.text()
+        if built is None:
+            self.statusBar().showMessage("preview not updated: press Build to create the material first")
+            return
+        if target and target != built:
+            self.statusBar().showMessage(
+                "preview not updated: the material is on %r, not %r - press Build" % (built, target))
+            return
         try:
-            ok = self.bridge.push(self.model)
+            try:
+                ok = self.bridge.push(self.model, object_name=built)
+            except TypeError:                 # a bridge without targeted pushes (tests, old code)
+                ok = self.bridge.push(self.model)
         except Exception as e:            # a dead listener must not kill the editor
             self.statusBar().showMessage("preview push failed: %s" % e)
             self.set_blender_connected(False)
             return
-        self.statusBar().showMessage("preview updated" if ok else "preview push rejected (build the material first?)")
+        if ok:
+            self.statusBar().showMessage("preview updated")
+            return
+        error = getattr(self.bridge, "last_error", None)
+        if error == "no listener":
+            self.set_blender_connected(False)
+        self.statusBar().showMessage("preview push rejected: %s" % (error or "build the material first?"))
 
 
 def selftest():
@@ -1520,9 +1724,9 @@ def selftest():
     # badge tracks the harvested-seed table
     w.load_model(VariantModel.template())
     w.set_field("seed", 9); w.set_field("complexity", 10)
-    assert "exact" in w.badge_label.text(), w.badge_label.text()
+    assert "measured" in w.badge_label.text(), w.badge_label.text()
     w.set_field("seed", 999)
-    assert "approximate" in w.badge_label.text(), w.badge_label.text()
+    assert "missing" in w.badge_label.text(), w.badge_label.text()
 
     # the live colour ramp tracks edits, with no Blender anywhere in sight
     w.load_model(VariantModel(seed=9, complexity=10))
@@ -1552,17 +1756,34 @@ def selftest():
     assert not w._push_timer.isActive(), "bridge=None must not schedule a push"
 
     class _FakeBridge:
-        def __init__(self): self.pushes = []
-        def push(self, model): self.pushes.append(model.brightnessBase); return True
+        def __init__(self): self.pushes = []; self._object = "dino_L0"; self.targets = []
+        def push(self, model, object_name=None):
+            self.pushes.append(model.brightnessBase); self.targets.append(object_name); return True
 
     fake = _FakeBridge()
     w2 = VariantEditorWindow(bridge=fake)
+    w2.object_name_edit.setText("dino_L0")
     w2.set_field("brightnessBase", 1.1)
     w2.set_field("brightnessBase", 1.2)
     assert w2._push_timer.isActive(), "edits with a bridge must schedule a push"
     assert fake.pushes == [], "push must be debounced, not immediate"
     w2._push_now()
     assert fake.pushes == [1.2], fake.pushes       # one push, carrying the latest value
+    assert fake.targets == ["dino_L0"], "pushes must name the object the material was built on"
+
+    # STALE TARGET: once the window names another object, a pending push must not re-grade the
+    # previous mesh -- the timer is cancelled and a forced push is refused with a reason.
+    w2.set_field("brightnessBase", 1.3)
+    w2.object_name_edit.setText("other_L0")
+    assert not w2._push_timer.isActive(), "changing the target must cancel a pending push"
+    w2._push_now()
+    assert fake.pushes == [1.2], fake.pushes
+    assert "press Build" in w2.statusBar().currentMessage(), w2.statusBar().currentMessage()
+    w2.object_name_edit.setText("dino_L0")
+    fake._object = None                            # nothing built yet
+    w2._push_now()
+    assert fake.pushes == [1.2] and "Build" in w2.statusBar().currentMessage()
+    fake._object = "dino_L0"
 
     # Pattern edits use their own debounce and send the unsaved in-memory model. A blank template
     # is intentionally inert; give it one opacity key so it represents an active pattern.
@@ -1587,6 +1808,7 @@ def selftest():
 
     # a listener that dies mid-session degrades to a red indicator, it does not raise
     class _DeadBridge:
+        _object = "dino_L0"                        # a material was built before the listener died
         def push(self, model): raise OSError("listener gone")
     w3 = VariantEditorWindow(bridge=_DeadBridge())
     w3._push_now()

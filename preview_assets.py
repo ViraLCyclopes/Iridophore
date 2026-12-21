@@ -171,45 +171,87 @@ def detect_mask_prefix(folder):
     return None
 
 
-def mask_dir_for(species):
-    """Folder holding a species' masks, or None.
+SEX_TOKENS = ("female", "male", "juvenile")
+
+
+def species_key(name):
+    """Comparable species identity: lowercase, separators and a trailing sex token removed.
+
+    `IndominusRex`, `indominus_rex` and `indominus_rex_female` all give "indominusrex".
+    """
+    tokens = [t for t in (name or "").lower().replace("-", "_").replace(" ", "_").split("_") if t]
+    if len(tokens) > 1 and tokens[-1] in SEX_TOKENS:
+        tokens.pop()
+    return "".join(tokens) or None
+
+
+def masks_match_species(mask_prefix, species):
+    """True / False, or None when either identity is unknown -- never a guess.
+
+    The prefix is read off the mask files (`psittacosaurus_female.playered_blendweights_...`), so it
+    names the species whose UVs those masks were painted for.
+    """
+    a, b = species_key(mask_prefix), species_key(species)
+    if not a or not b:
+        return None
+    return a == b
+
+
+def mask_source_for(species):
+    """(folder, source, note) for a species' masks, or (None, None, note).
 
     Resolution order:
 
       1. the CONFIGURED texture folder (editor UI: Textures > Browse), stored by
-         `jwe3_config.set_textures_dir`. One folder, repointed as you move between species. This is
-         the supported mechanism -- texture sets are large and user-extracted, and belong wherever
-         the user keeps them, not inside the install;
+         `jwe3_config.set_textures_dir`. One folder, repointed as you move between species -- so it
+         is used ONLY when its masks belong to `species`. It used to be returned for every species,
+         which put Deinosuchus masks on a Baryonyx mesh without a word;
       2. LEGACY: `Textures/<Species>` inside the install. That folder ships EMPTY and exists only so
-         an existing setup keeps working. Nothing should be copied into it any more; it can be
-         dropped once no one is relying on it.
+         an existing setup keeps working.
 
     The legacy scan matches case-insensitively, then falls back to an abbreviated folder name
     (`Loki` -> Lokiceratops, `Psittaco` -> Psittacosaurus), longest match first. Users name these
     folders by hand, so exact-match-only was too brittle.
     """
     if not species:
-        return None
+        return None, None, "no species"
+    note = None
     try:
         import jwe3_config
         configured = jwe3_config.textures_dir()
     except Exception:
         configured = None          # config is optional; never let it break preview resolution
     if configured:
-        return configured
+        prefix = detect_mask_prefix(configured)
+        match = masks_match_species(prefix, species)
+        if match:
+            return configured, "configured texture folder", None
+        if prefix is None:
+            note = "the configured texture folder holds no blend-weight masks"
+        elif match is False:
+            note = "the configured texture folder holds %s masks, not %s" % (prefix, species)
+        else:
+            note = "cannot tell which species the configured texture folder is for"
     if not os.path.isdir(TEXTURES_DIR):
-        return None
+        return None, None, note
     dirs = [d for d in sorted(os.listdir(TEXTURES_DIR))
             if os.path.isdir(os.path.join(TEXTURES_DIR, d))]
     low = species.lower()
     for d in dirs:
         if d.lower() == low:
-            return os.path.join(TEXTURES_DIR, d)
+            return os.path.join(TEXTURES_DIR, d), "Textures/%s" % d, note
     best = None
     for d in dirs:
         if len(d) >= 4 and low.startswith(d.lower()) and (best is None or len(d) > len(best)):
             best = d
-    return os.path.join(TEXTURES_DIR, best) if best else None
+    if best:
+        return os.path.join(TEXTURES_DIR, best), "Textures/%s" % best, note
+    return None, None, note
+
+
+def mask_dir_for(species):
+    """Folder holding a species' masks, or None. See `mask_source_for`."""
+    return mask_source_for(species)[0]
 
 
 def preview_paths(species, sex=None):
@@ -264,59 +306,82 @@ def generate_layers_json(species, sex="Female", folder=None):
         "the variant .fgm from there." % (species, "\n  ".join(errors)))
 
 
-def assets_for(model_species, model_sex=None, fgm_path=None, fgm_species=None, allow_generate=True,
-               model_dir=None):
-    """(mask_dir, mask_prefix, layers_json) for previewing `fgm_path` on a `model_species` mesh.
+def resolve_assets(model_species, model_sex=None, fgm_path=None, fgm_species=None,
+                   allow_generate=True, model_dir=None):
+    """Everything a preview build will use, and WHERE each piece came from.
+
+    Returns {"mask_dir", "mask_prefix", "mask_source", "layers_json", "layers_source", "notes"}.
+    Raises AssetError naming the missing piece rather than returning a bare None.
 
     Mask folder, in order of preference:
 
+      0. The folder the MODEL itself was imported from, when the caller could work it out. This is
+         cobra-tools' own rule -- `create_material(reporter, in_dir, matname)` reads the .fgm and
+         lists the .png files out of the single folder the mesh came from -- and it is right even
+         for a cross-species preview, because it is the model's folder, not the .fgm's.
       1. The folder the .fgm was imported from -- a species you extracted yourself sits in one
-         folder (models.ms2 + its masks + its variant/layer FGMs), so that is where its textures
-         are. Skipped when the .fgm belongs to a DIFFERENT species than the model, because then the
-         masks must still come from the model (its UVs), not from the .fgm.
-      2. `Textures/<Species>` for the model's species.
+         folder (models.ms2 + its masks + its variant/layer FGMs). Skipped when the .fgm belongs to
+         a DIFFERENT species than the model, because the masks must follow the model's UVs.
+      2. `mask_source_for(model_species)`: the configured texture folder if it is for this species,
+         then the legacy `Textures/<Species>`.
 
-    Raises AssetError naming the missing piece rather than returning a bare None.
+    Folders 1 and 2 must hold masks whose prefix names the model's species. An unknown model
+    species is an error, not a reason to use whatever folder happens to be configured.
     """
-    cross = bool(fgm_species and model_species
-                 and fgm_species.lower() != model_species.lower())
-
-    mask_dir = mask_prefix = None
-    # 0. The folder the MODEL itself was imported from, when the caller could work it out. This is
-    #    cobra-tools' own rule -- `create_material(reporter, in_dir, matname)` reads the .fgm and
-    #    lists the .png files out of the single folder the mesh came from -- and it is right even
-    #    for a cross-species preview, because it is the model's folder, not the .fgm's.
+    if not model_species:
+        raise AssetError("cannot tell which species the Blender mesh is -- choose it in Species")
+    cross = bool(fgm_species and fgm_species.lower() != model_species.lower())
+    notes = []
+    mask_dir = mask_prefix = source = None
     if model_dir:
         prefix = detect_mask_prefix(model_dir)
         if prefix:
-            mask_dir, mask_prefix = model_dir, prefix
+            mask_dir, mask_prefix, source = model_dir, prefix, "the model's own folder"
     if mask_dir is None and fgm_path and not cross:
         folder = os.path.dirname(os.path.abspath(fgm_path))
         prefix = detect_mask_prefix(folder)
-        if prefix:
-            mask_dir, mask_prefix = folder, prefix
+        if prefix and masks_match_species(prefix, model_species) is not False:
+            mask_dir, mask_prefix, source = folder, prefix, "the .fgm's folder"
+        elif prefix:
+            notes.append("the .fgm's folder holds %s masks, not %s" % (prefix, model_species))
     if mask_dir is None:
-        mask_dir = mask_dir_for(model_species)
-        mask_prefix = detect_mask_prefix(mask_dir) if mask_dir else None
+        folder, where, note = mask_source_for(model_species)
+        if note:
+            notes.append(note)
+        prefix = detect_mask_prefix(folder) if folder else None
+        if prefix and masks_match_species(prefix, model_species) is not False:
+            mask_dir, mask_prefix, source = folder, prefix, where
+        elif prefix:
+            notes.append("%s holds %s masks, not %s" % (where, prefix, model_species))
 
-    if mask_dir is None or mask_prefix is None:
+    if mask_dir is None:
         where = ("the folder holding %s, nor Textures/%s" % (os.path.basename(fgm_path or "?"), model_species)
                  if fgm_path and not cross else "Textures/%s" % model_species)
         raise AssetError(
-            "no blend-weight masks for %s -- looked in %s.\nExtract the species (its models.ms2, "
+            "no blend-weight masks for %s -- looked in %s%s.\nExtract the species (its models.ms2, "
             "its *%sNN]_R.png masks and its FGMs all in one folder) and import the .fgm from there."
-            % (model_species, where, MASK_MARKER))
+            % (model_species, where, (" (" + "; ".join(notes) + ")") if notes else "", MASK_MARKER))
 
     layers_json = layers_json_for(model_species, model_sex)
+    layers_source = "LayerJSON library"
     if layers_json is None and allow_generate:
         # Prefer the folder the assets actually came from -- the model's own folder if we know it,
         # otherwise the .fgm's. Both normally hold the .dinosaurmateriallayers file.
         src = model_dir or (os.path.dirname(os.path.abspath(fgm_path)) if fgm_path else None)
         layers_json = generate_layers_json(model_species, model_sex, folder=src)
+        layers_source = "generated from %s" % (src or "the game")
     if layers_json is None:
         raise AssetError("no LayerJSON for %s -- run:  python export_layers.py %s"
                          % (model_species, model_species))
-    return mask_dir, mask_prefix, layers_json
+    return {"mask_dir": mask_dir, "mask_prefix": mask_prefix, "mask_source": source,
+            "layers_json": layers_json, "layers_source": layers_source, "notes": notes}
+
+
+def assets_for(model_species, model_sex=None, fgm_path=None, fgm_species=None, allow_generate=True,
+               model_dir=None):
+    """(mask_dir, mask_prefix, layers_json) -- `resolve_assets` without the provenance."""
+    r = resolve_assets(model_species, model_sex, fgm_path, fgm_species, allow_generate, model_dir)
+    return r["mask_dir"], r["mask_prefix"], r["layers_json"]
 
 
 def previewable_species():

@@ -46,12 +46,13 @@ def model_to_block(model, species="Preview", sex=None, variant=0):
     """Assemble the palette block `blender_palette_nodes.apply_to` expects, from a VariantModel.
 
     Same key set as `export_palette.block`. The gradient is taken from `coefficients_for`; a
-    non-harvested seed yields a flat gradient and coeffExact False.
+    non-harvested seed yields a flat gradient and coeffExact False; coeffStatus says which case.
 
     `keyType` is forced True. `u_globalKeyType` is a real FGM attribute and it VARIES, but it does
     not predict the render -- see the comment on the field below.
     """
-    row, exact = ep.coefficients_for(int(model.seed), int(model.complexity))
+    found = ep.lookup(int(model.seed), int(model.complexity))
+    row, exact = found["row"], found["status"] == ep.MEASURED
     grad = (dict(gradOffset=row["gradOffset"], gradAmplitude=row["gradAmplitude"],
                  gradFreq=row["gradFreq"], gradPhase=row["gradPhase"])
             if row is not None else dict(FLAT_GRAD))
@@ -102,6 +103,12 @@ def model_to_block(model, species="Preview", sex=None, variant=0):
         "furTint": [float(c) for c in getattr(model, "furTint", (1.0, 1.0, 1.0))],
         "gradientEnabled": row is not None,
         "coeffExact": bool(exact),
+        # measured / reconstructed / missing / invalid / conflict -- see coeff_store.lookup. The
+        # Blender side labels from this, so a reconstructed gradient is never called "flat" and a
+        # quarantined one never "exact".
+        "coeffStatus": found["status"],
+        "coeffSourceComplexity": found["source_complexity"],
+        "coeffNote": found["uncertain"],
         "coeffSource": row.get("from") if row is not None else None,
         **grad,
     }
@@ -113,6 +120,7 @@ class PreviewBridge:
     def __init__(self, host=HOST, port=PORT, timeout=10.0):
         self.host, self.port, self.timeout = host, port, timeout
         self._object = None          # the imported mesh object name, remembered for re-grades
+        self.last_error = None       # why the last request failed: "no listener" or the reply's error
 
     # -- framing ----------------------------------------------------------
     def _request(self, obj):
@@ -125,9 +133,12 @@ class PreviewBridge:
                 s.sendall(struct.pack(">I", len(body)) + body)
                 hdr = self._recv_exact(s, 4)
                 (n,) = struct.unpack(">I", hdr)
-                return json.loads(self._recv_exact(s, n).decode("utf-8"))
+                reply = json.loads(self._recv_exact(s, n).decode("utf-8"))
         except (OSError, ValueError):
+            self.last_error = "no listener"
             return None
+        self.last_error = None if (reply or {}).get("ok") else (reply or {}).get("error", "rejected")
+        return reply
 
     @staticmethod
     def _recv_exact(s, n):
@@ -152,7 +163,6 @@ class PreviewBridge:
         swapped for the set's own and the material is tagged with which one, everything else being
         identical. Omit both for the plain species build.
         """
-        self._object = object_name
         msg = {"cmd": "build", "object": object_name, "mask_dir": mask_dir,
                "mask_prefix": mask_prefix, "layers_json": layers_json}
         if base_diffuse:
@@ -160,11 +170,23 @@ class PreviewBridge:
         if skin_name:
             msg["skin_name"] = skin_name
         r = self._request(msg)
-        return bool(r and r.get("ok"))
+        ok = bool(r and r.get("ok"))
+        # Remembered only on SUCCESS: a failed build leaves the previous material where it was, and
+        # later pushes must keep targeting that one, not the object that failed.
+        if ok:
+            self._object = object_name
+        return ok
 
-    def push(self, model):
-        """Re-grade the current material from the model."""
-        r = self._request({"cmd": "grade", "block": model_to_block(model)})
+    def push(self, model, object_name=None):
+        """Re-grade the current material from the model.
+
+        `object_name` makes the grade conditional: the listener refuses it unless the last built
+        material is still on that object, so a push can never land on a different mesh.
+        """
+        msg = {"cmd": "grade", "block": model_to_block(model)}
+        if object_name:
+            msg["object"] = object_name
+        r = self._request(msg)
         return bool(r and r.get("ok"))
 
     def push_pattern(self, pattern_model, source="live", index_map=None, part="",
@@ -234,9 +256,14 @@ class PreviewBridge:
 
     @staticmethod
     def gradient_exact(seed, complexity):
-        """True if this seed's gradient coefficients are harvested (preview is exact)."""
+        """True only for an undisputed measurement at exactly this seed and complexity."""
         _row, exact = ep.coefficients_for(int(seed), int(complexity))
         return bool(exact)
+
+    @staticmethod
+    def gradient_status(seed, complexity):
+        """The full `coeff_store.lookup` result: status, source complexity and uncertainty."""
+        return ep.lookup(int(seed), int(complexity))
 
 
 def selftest():

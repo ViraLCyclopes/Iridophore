@@ -287,7 +287,7 @@ def _build_on_object(object_name, mask_dir, mask_prefix, layers_json, base_diffu
     """
     import bpy
     sys.path.insert(0, _parent_dir())
-    from blender_layer_nodes import build_from_json
+    from blender_layer_nodes import build_from_json, captured_projection_options
 
     global _current_mat, _current_grade
     obj, _candidates = _resolve_object(object_name)
@@ -310,6 +310,12 @@ def _build_on_object(object_name, mask_dir, mask_prefix, layers_json, base_diffu
         kw["projection_position_center"] = tuple((mins[i] + maxs[i]) * 0.5 for i in range(3))
     if base_diffuse:
         kw["base_diffuse_override"] = base_diffuse
+    # Keep measured coordinates when rebuilding a capture preview or switching its skin.
+    # Isolate it from ordinary BOX materials used by other meshes of the same species.
+    measured = captured_projection_options(obj)
+    if measured:
+        kw.update(measured)
+        kw["mat_name"] = "JWE3_Captured_" + obj.name
     mat = build_from_json(layers_json, mask_dir, mask_prefix, **kw)
     if skin_name:
         mat["jwe3_variantset"] = skin_name
@@ -378,6 +384,30 @@ def _unsplice_grade(mat, node_name):
         bpy.data.node_groups.remove(tree)
 
 
+def _gradient_word(block):
+    """measured / reconstructed / missing / invalid / conflict, from the editor's block.
+
+    `coeffStatus` comes from coeff_store.lookup; older editors send only `coeffExact`, whose False
+    meant anything from "rebuilt from another complexity" to "nothing known", so it maps to the
+    non-committal "approximate" rather than claiming the gradient is flat.
+    """
+    status = block.get("coeffStatus")
+    if status:
+        return status
+    return "measured" if block.get("coeffExact") else "approximate"
+
+
+def _gradient_suffix(block):
+    """Node-label suffix: empty for a measured gradient, otherwise what the preview is showing."""
+    return {
+        "measured": "",
+        "reconstructed": "   (gradient reconstructed from cx%s)" % block.get("coeffSourceComplexity"),
+        "missing": "   (NO COEFFS - base grade only)",
+        "invalid": "   (coefficient rows invalid - base grade only)",
+        "conflict": "   (DISPUTED coefficients - see harvest report)",
+    }.get(_gradient_word(block), "   (gradient approximate)")
+
+
 def _grade_current(block):
     """Re-grade the current material, replacing any previous grade. Returns False if nothing built."""
     sys.path.insert(0, _parent_dir())
@@ -396,13 +426,30 @@ def _grade_current(block):
     stem = _current_mat.get("jwe3_variant_fgm")
     if pg is not None and stem:
         pg.label = "%s   seed %d/%d%s" % (stem, block["seed"], block["complexity"],
-                                          "" if block["coeffExact"] else
-                                          "   (NO COEFFS - base grade only)")
+                                          _gradient_suffix(block))
     return True
 
 
 def _cmd_grade(cmd):
-    """Handle {"cmd": "grade", "block": {...}} -- must run on Blender's main thread."""
+    """Handle {"cmd": "grade", "block": {...}} -- must run on Blender's main thread.
+
+    With "object", the grade is CONDITIONAL on the last built material still being that object's
+    active material. The last build may have been replaced since -- by a File > Import onto another
+    mesh, or a Build from another editor state -- and an unconditional grade would recolour the
+    wrong mesh with this document. Older editors send no "object" and keep the old behaviour.
+    """
+    target = cmd.get("object")
+    if target:
+        obj, _candidates = _resolve_object(target)
+        current = _current_mat
+        try:
+            same = obj is not None and current is not None and obj.active_material == current
+        except ReferenceError:            # the material was freed (File > New, undo)
+            same = False
+        if not same:
+            return {"ok": False,
+                    "error": "stale target: the last built material is not on %r - press Build"
+                             % target}
     if not _grade_current(cmd["block"]):
         return {"ok": False, "error": "build first"}
     return {"ok": True}
@@ -723,7 +770,7 @@ def _import_part_variant(fgm_path, model, part, slot_index):
         mat["jwe3_variant_path"] = fgm_path
         mat["jwe3_seed"] = int(block["seed"])
         mat["jwe3_complexity"] = int(block["complexity"])
-        mat["jwe3_gradient"] = "exact" if block["coeffExact"] else "approximate"
+        mat["jwe3_gradient"] = _gradient_word(block)
         if slot_index is not None:
             mat["jwe3_variant_index"] = slot_index
         graded.append("%s (%s)" % (obj.name, mat.name))
@@ -731,7 +778,7 @@ def _import_part_variant(fgm_path, model, part, slot_index):
     msg = "%s -> %s part: %s -- seed %d/%d, gradient %s%s" % (
         os.path.basename(fgm_path), part, ", ".join(graded),
         int(model.seed), int(model.complexity),
-        "exact" if block["coeffExact"] else "APPROXIMATE (seed not harvested)",
+        _gradient_word(block) + _gradient_suffix(block),
         "  [built from %s]" % ", ".join(sorted(set(built))) if built else "")
     if unresolved:
         # Partial build, reported rather than hidden: name the files and where we looked, so the
@@ -852,12 +899,12 @@ def import_variant(fgm_path, object_name=None):
     _current_mat["jwe3_variant_path"] = fgm_path
     _current_mat["jwe3_seed"] = int(model.seed)
     _current_mat["jwe3_complexity"] = int(model.complexity)
-    _current_mat["jwe3_gradient"] = "exact" if block["coeffExact"] else "approximate"
+    _current_mat["jwe3_gradient"] = _gradient_word(block)
     grade_node = _current_mat.node_tree.nodes.get(_current_grade or "")
     if grade_node is not None:
         grade_node.label = "%s   seed %d/%d%s" % (
             stem, model.seed, model.complexity,
-            "" if block["coeffExact"] else "   (NO COEFFS - base grade only)")
+            _gradient_suffix(block))
 
     # Rebuilding the body above orphaned the mirrored layer chains in fur_shell/fur_fin. Put them
     # back before returning -- see _remirror_derived. Textures come from the same folder the masks
@@ -868,8 +915,7 @@ def import_variant(fgm_path, object_name=None):
     _last_import = {"path": fgm_path, "object": object_name, "species": model_species,
                     "sex": model_sex, "serial": _last_import["serial"] + 1}
 
-    exact = "exact" if block["coeffExact"] else \
-            "APPROXIMATE (seed not harvested: grade exact, gradient flat)"
+    exact = _gradient_word(block) + _gradient_suffix(block)
     cross = "" if (fgm_species or "").lower() == (model_species or "").lower() else \
             "  [%s colours on the %s model]" % (fgm_species, model_species)
     derived = ""
@@ -1372,9 +1418,8 @@ def _register_ui():
 
     bpy.types.Scene.jwe3_species_dir = bpy.props.StringProperty(
         name="Species", subtype="DIR_PATH",
-        description="Folder holding the variant FGMs and the .dinosaurmaterialvariants manifest. "
-                    "Use the copy WITH the manifest -- a pristine extraction has none, and the "
-                    "part each variant belongs to cannot be resolved without it")
+        description="Extracted folder with models.ms2 and layered materials for baking. "
+                    "Applying variants also requires the .dinosaurmaterialvariants manifest")
     bpy.types.Scene.jwe3_variant_index = bpy.props.EnumProperty(
         name="Variant", items=_variant_items, description="Cosmetic slot to apply")
     bpy.types.Scene.jwe3_seed_override = bpy.props.StringProperty(
@@ -1431,6 +1476,101 @@ def _register_ui():
     bpy.utils.register_class(JWE3_OT_apply_variant_all)
     _ui_classes.append(JWE3_OT_apply_variant_all)
 
+    from bpy_extras.io_utils import ExportHelper
+
+    class JWE3_OT_bake_layers(bpy.types.Operator, ExportHelper):
+        """Bake the largest layered LOD0 body from an extracted species folder in background Blender"""
+        bl_idname = "jwe3.bake_layers"
+        bl_label = "Bake Layer Normal"
+        filename_ext = ".png"
+        filter_glob: bpy.props.StringProperty(default="*.png", options={'HIDDEN'})
+        check_existing: bpy.props.BoolProperty(default=False, options={'HIDDEN'})
+        size: bpy.props.EnumProperty(name="Square resolution", default="4096", items=[
+            ("2048", "2K", ""), ("4096", "4K", ""), ("8192", "8K", "Needs more memory")])
+        mode: bpy.props.EnumProperty(name="Include", items=[
+            ("ALL", "Base + layers", "Includes the body normal map"),
+            ("DETAIL", "Layers only", "Relief on the untextured body")])
+        convention: bpy.props.EnumProperty(name="Normal format", items=[
+            ("GL", "OpenGL (+Y)", "Use in Blender"), ("DX", "DirectX (-Y)", "Invert green")])
+        _timer = None
+        _process = None
+
+        @classmethod
+        def poll(cls, context):
+            return bool(context.scene.jwe3_species_dir.strip()) and not bpy.app.background
+
+        def invoke(self, context, event):
+            folder = os.path.normpath(bpy.path.abspath(context.scene.jwe3_species_dir))
+            self.filepath = os.path.join(folder, os.path.basename(folder) + "_layer_normal.png")
+            return ExportHelper.invoke(self, context, event)
+
+        def execute(self, context):
+            import subprocess
+            import tempfile
+            sc = context.scene
+            folder = bpy.path.abspath(sc.jwe3_species_dir)
+            output = bpy.path.abspath(self.filepath)
+            if not os.path.isfile(os.path.join(folder, "models.ms2")):
+                self.report({'ERROR'}, "Choose the extracted folder containing models.ms2")
+                return {'CANCELLED'}
+            if os.path.exists(output) or not output.lower().endswith(".png"):
+                self.report({'ERROR'}, "Choose a new PNG filename. Existing files are protected")
+                return {'CANCELLED'}
+            command = [bpy.app.binary_path, "-b", "--factory-startup", "--disable-autoexec",
+                       "--python-exit-code", "1", "-P", os.path.join(_here(), "bake_layers.py"),
+                       "--", folder, output, "--size", self.size]
+            if self.mode == "DETAIL":
+                command.append("--detail")
+            if self.convention == "DX":
+                command.append("--directx")
+            self._log = tempfile.TemporaryFile()
+            try:
+                self._process = subprocess.Popen(command, stdout=self._log, stderr=subprocess.STDOUT,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except OSError as exc:
+                self._log.close()
+                self.report({'ERROR'}, str(exc))
+                return {'CANCELLED'}
+            wm = context.window_manager
+            self._timer = wm.event_timer_add(.5, window=context.window)
+            wm.modal_handler_add(self)
+            sc.jwe3_last_report = "Baking %s px %s (Esc cancels)" % (self.size, self.convention)
+            return {'RUNNING_MODAL'}
+
+        def cancel(self, context):
+            if self._process and self._process.poll() is None:
+                self._process.terminate()
+            if self._timer:
+                context.window_manager.event_timer_remove(self._timer)
+                self._timer = None
+            if self._process:
+                self._log.close()
+                context.scene.jwe3_last_report = "Bake cancelled"
+
+        def modal(self, context, event):
+            if event.type == 'ESC' and self._process.poll() is None:
+                self.cancel(context)
+                return {'CANCELLED'}
+            if event.type != 'TIMER' or self._process.poll() is None:
+                return {'PASS_THROUGH'}
+            context.window_manager.event_timer_remove(self._timer)
+            self._timer = None
+            with self._log as log:
+                log.seek(0)
+                lines = log.read().decode(errors='replace').splitlines()
+            result = next((s for s in lines if s.startswith("BAKED ")), None)
+            ok = self._process.returncode == 0 and result
+            if not ok:
+                print("\n".join(lines[-25:]))
+                result = next((s for s in reversed(lines) if "Error:" in s and
+                               not s.startswith("Error: script failed")), "Bake failed. See console")
+            context.scene.jwe3_last_report = result
+            self.report({'INFO'} if ok else {'ERROR'}, result)
+            return {'FINISHED'} if ok else {'CANCELLED'}
+
+    bpy.utils.register_class(JWE3_OT_bake_layers)
+    _ui_classes.append(JWE3_OT_bake_layers)
+
     class JWE3_PT_variants(bpy.types.Panel):
         bl_label = "JWE3 Variants"
         bl_idname = "VIEW3D_PT_jwe3_variants"
@@ -1447,9 +1587,12 @@ def _register_ui():
             row.prop(sc, "jwe3_seed_override")
             col.separator()
             col.operator("jwe3.apply_variant_all", icon="MATERIAL")
+            col.operator("jwe3.bake_layers", icon="IMAGE_DATA")
             if sc.jwe3_last_report:
                 col.separator()
-                col.label(text=sc.jwe3_last_report, icon="INFO")
+                import textwrap
+                for line in textwrap.wrap(sc.jwe3_last_report, width=max(22, context.region.width // 8)):
+                    col.label(text=line)
 
     bpy.utils.register_class(JWE3_PT_variants)
     _ui_classes.append(JWE3_PT_variants)

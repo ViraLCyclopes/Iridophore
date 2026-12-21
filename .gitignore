@@ -40,3 +40,7 @@ Backup_SeedSweep*/
 .vscode/
 .idea/
 *.swp
+
+# Blender scenes and their autosave backups (large, local diagnostics only)
+*.blend
+*.blend[0-9]

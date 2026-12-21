@@ -102,13 +102,41 @@ class HarvestWindow(QtWidgets.QWidget):
             "Do not use a newer sweep's table for an older capture.")
         self.bind_sweep_button.clicked.connect(self.do_bind_sweep)
         blay2.addWidget(self.bind_sweep_button)
+        # Read-only: lists quarantined seeds and audits the tables for contradictions nobody has
+        # flagged. Deciding one stays a deliberate command with a written reason (coeff_review.py).
+        self.review_button = QtWidgets.QPushButton("Review conflicts")
+        self.review_button.setToolTip(
+            "List quarantined seeds with the evidence for each, and check the tables for "
+            "contradictions that were never quarantined. Changes nothing.")
+        self.review_button.clicked.connect(self.do_review)
+        blay2.addWidget(self.review_button)
         outer.addWidget(bar)
         outer.addStretch(1)
+
+        # --- running job: output streams into the log; the window stays responsive
+        jobrow = QtWidgets.QHBoxLayout()
+        self.job_label = QtWidgets.QLabel("")
+        self.job_bar = QtWidgets.QProgressBar()
+        self.job_bar.setRange(0, 0)                 # busy indicator: the scripts print progress
+        self.cancel_button = QtWidgets.QPushButton("Cancel")
+        self.cancel_button.clicked.connect(self.on_cancel)
+        jobrow.addWidget(self.job_label)
+        jobrow.addWidget(self.job_bar, 1)
+        jobrow.addWidget(self.cancel_button)
+        self.job_row = QtWidgets.QWidget()
+        self.job_row.setLayout(jobrow)
+        self.job_row.setVisible(False)
+        outer.addWidget(self.job_row)
 
         # --- log
         self.log = QtWidgets.QPlainTextEdit()
         self.log.setReadOnly(True)
         outer.addWidget(self.log, 1)
+
+        self.jobs = harvest_runner.JobRunner(self)
+        self.jobs.line.connect(self.append_log)
+        self.jobs.started.connect(lambda _name: self._set_busy(True))
+        self.jobs.finished.connect(lambda _name, _code: self._set_busy(False))
 
         self.restore_button.clicked.connect(self.on_restore)
         self.card_button.clicked.connect(self.on_card_action)
@@ -140,14 +168,20 @@ class HarvestWindow(QtWidgets.QWidget):
             if b is not None:
                 b.setEnabled(enabled)
                 b.setToolTip("" if enabled else why)
+        self._set_busy(self.jobs.busy())
 
         # Say plainly what was assumed about captures that were already on disk, rather than
         # silently ignoring them.
         if self.state.first_run and self.state.captures:
             self.append_log(
-                "%d capture(s) were already in %s. Treating them as already harvested -- press "
-                "Harvest if you want them scanned anyway (it is idempotent)."
+                "%d capture(s) in %s have no harvest record, so they are treated as NOT scanned. "
+                "Harvest scans them; already-held results are simply matched again."
                 % (len(self.state.captures), harvest_state.captures_dir()))
+        if self.state.outdated_captures:
+            self.append_log(
+                "%d capture(s) were scanned by an older scanner, fingerprint table or sweep "
+                "association. Their results are kept; rescan them with `harvest_blocks.py --rescan`."
+                % len(self.state.outdated_captures))
 
     def card_for(self, action):
         """(title, body, button label) for a state. Pure -- touches no widgets, so it is testable.
@@ -191,13 +225,49 @@ class HarvestWindow(QtWidgets.QWidget):
         self.log.appendPlainText(line)
 
     # ---------------------------------------------------------------- actions
+    # ---------------------------------------------------------------- jobs
+    def _set_busy(self, busy):
+        """While a job runs every action that starts another one is locked, and Cancel is shown."""
+        self.job_row.setVisible(busy)
+        if busy:
+            self.job_label.setText("running: %s" % (self.jobs.name or ""))
+            self.cancel_button.setEnabled(self.jobs.name not in harvest_runner.NOT_CANCELLABLE)
+        for b in list(self.action_buttons.values()) + [self.card_button, self.harvest_one_button,
+                                                      self.bind_sweep_button, self.restore_button,
+                                                      self.review_button]:
+            if busy:
+                b.setEnabled(False)
+        if not busy and self.state is not None:
+            for action, (enabled, _why) in self.action_availability().items():
+                if action in self.action_buttons:
+                    self.action_buttons[action].setEnabled(enabled)
+            self.card_button.setEnabled(True)
+            self.harvest_one_button.setEnabled(True)
+            self.bind_sweep_button.setEnabled(True)
+            self.review_button.setEnabled(True)
+            self.restore_button.setEnabled(self.state.game_modified)
+
+    def _start(self, script, args=(), on_done=None):
+        if not self.jobs.start(script, args, on_done):
+            self.append_log("another job is still running - wait for it or press Cancel")
+            return False
+        return True
+
+    def on_cancel(self):
+        self.append_log(self.jobs.cancel())
+
     def on_restore(self):
         if not self._confirm("Restore game files",
-                             "Restore every backed-up OVL to its original state?"):
+                             "Restore the sweep's changes to your game files?\n\n"
+                             "Files changed since the sweep (a game update, another mod) are "
+                             "reported and left alone."):
             return
-        code, _out = harvest_runner.run("restore", ["--apply"], on_line=self.append_log)
-        self.append_log("restore finished with code %d" % code)
-        self.refresh()
+
+        def done(code):
+            self.append_log("restore finished with code %d%s" % (
+                code, " - some files are UNRESOLVED, see above" if code == 5 else ""))
+            self.refresh()
+        self._start("restore", ["--apply"], done)
 
     def on_card_action(self):
         """Run whatever the current card offers."""
@@ -235,8 +305,7 @@ class HarvestWindow(QtWidgets.QWidget):
 
     def do_configure(self):
         setup = os.path.join(os.path.dirname(HERE), "setup_gui.py")
-        harvest_runner.run(setup, on_line=self.append_log)
-        self.refresh()
+        self._start(setup, (), lambda _code: self.refresh())
 
     def do_plan(self):
         # Validate BEFORE offering to touch a single game file.
@@ -246,47 +315,66 @@ class HarvestWindow(QtWidgets.QWidget):
                 self.append_log("BLOCKED: %s" % r)
             self._confirm("Cannot install a sweep", "\n\n".join(reasons))
             return
-        code, _out = harvest_runner.run("plan", ["--selftest"], on_line=self.append_log)
+        self._start("plan", ["--selftest"], self._plan_validated)
+
+    def _plan_validated(self, code):
         if code != 0:
             self.append_log("plan validation failed (%d) - nothing was installed" % code)
             return
         if not self._confirm(
                 "Install sweep",
                 "The plan validated. Installing MODIFIES your game's OVL files.\n\n"
-                "Originals are backed up first and you can restore at any time.\n\nInstall now?"):
+                "Every file of every target is backed up and the edits are verified on staged "
+                "copies first; you can restore at any time.\n\nInstall now?"):
             return
-        code, _out = harvest_runner.run("plan", on_line=self.append_log)
-        self.append_log("install finished with code %d" % code)
-        # Re-check: an install that failed halfway still leaves backups, and the banner must show it.
+        self._start("plan", [], self._plan_installed)
+
+    def _plan_installed(self, code):
+        messages = {0: "install finished", 3: "install REFUSED - nothing was changed",
+                    4: "install FAILED - see above for what was rolled back",
+                    6: "install cancelled before any game file was changed"}
+        self.append_log("%s (code %d)" % (messages.get(code, "install ended"), code))
+        # Re-check from disk: the banner must reflect what the journal says, whatever happened.
         self.refresh()
-        if code == 0 and not self.state.game_modified:
-            self.append_log("WARNING: install reported success but no backups were written.")
+
+    def do_review(self):
+        def done(_code):
+            self.append_log("To settle a seed: python coeff_review.py --show SEED, then "
+                            "--resolve SEED --accept N[,N] --reason \"why\"")
+        self._start("review", ["--audit"], done)
 
     def do_spawn(self):
-        harvest_runner.run("spawn", on_line=self.append_log)
-        self.refresh()
+        self._start("spawn", (), lambda _code: self.refresh())
 
     def do_harvest(self):
-        code, _out = harvest_runner.run("harvest", on_line=self.append_log)
+        self._start("harvest", (), self._harvest_done)
+
+    def _harvest_done(self, code, name=None):
+        # No timestamp: each capture's own ledger record says whether it was scanned and committed.
+        label = name or "harvest"
         if code == 0:
-            # Without this the same captures look "new" forever and the card never advances.
-            harvest_state.set_last_harvest_stamp()
+            self.append_log("%s finished; per-capture results are listed above" % label)
+        elif code == 3:
+            self.append_log("Nothing to harvest: every capture is already scanned.")
         elif code == 2:
             self.append_log("Non-conflicting results saved. Conflicting seeds remain quarantined; "
                             "see gradient_coefficients.json.harvest-report.json.")
+        elif code == harvest_runner.CANCELLED:
+            self.append_log("%s cancelled - nothing was committed; the captures stay pending" % label)
         else:
-            self.append_log("harvest failed (%d) - captures left marked as new" % code)
-            self.append_log("running audit to show what the captures actually contained...")
-            harvest_runner.run("audit", on_line=self.append_log)
+            self.append_log("%s failed (%d) - nothing was committed; the captures stay pending"
+                            % (label, code))
+            if name is None:
+                self.append_log("running audit to show what the captures actually contained...")
+                self._start("audit", (), lambda _c: self.refresh())
+                return
         self.refresh()
 
     def do_harvest_one(self):
         """Harvest a SINGLE capture. `harvest_blocks.py <substring>` already supports this.
 
-        Deliberately does NOT move the last-harvest stamp: the stamp means "everything up to here
-        has been scanned", and a targeted scan does not establish that. Moving it would silently
-        mark every other pending capture as seen. So the card keeps offering Harvest until a full
-        scan runs, which is correct.
+        Records a result for THAT capture only (see capture_ledger); every other pending capture
+        stays pending, so the card keeps offering Harvest for them.
         """
         folder = harvest_state.captures_dir() or ""
         path = self._pick_file("Choose a capture to harvest", folder)
@@ -294,13 +382,8 @@ class HarvestWindow(QtWidgets.QWidget):
             return
         name = os.path.basename(path)
         self.append_log("harvesting only %s ..." % name)
-        code, _out = harvest_runner.run(
-            "harvest", [name, "--captures-dir", os.path.dirname(path)], on_line=self.append_log)
-        if code == 2:
-            self.append_log("Non-conflicting results saved; conflicting seeds quarantined in the scan report.")
-        elif code != 0:
-            self.append_log("harvest of %s failed (%d)" % (name, code))
-        self.refresh()
+        self._start("harvest", [name, "--captures-dir", os.path.dirname(path)],
+                    lambda code: self._harvest_done(code, name))
 
     def do_bind_sweep(self):
         path = self._pick_file("Choose the swept capture", harvest_state.captures_dir() or "")
@@ -332,15 +415,24 @@ class HarvestWindow(QtWidgets.QWidget):
     def import_harvest(self, path):
         """Merge someone else's harvest file into this user's table. Returns rows ADDED.
 
-        `coeff_store.merge` returns (added, updated, total, rejected). `rejected` counts rows with
-        no coefficients, which merge drops so a malformed harvest cannot poison the table -- worth
-        showing, because a file that merges 0 of 40 rows is a broken file, not an empty one.
+        `coeff_store.merge` validates with the same rules as harvesting. Malformed rows are refused
+        with a reason, and rows contradicting held measurements are quarantined, not overwritten --
+        both are shown, because a file that merges 0 of 40 rows is a broken file, not an empty one.
         """
-        added, updated, total, rejected = harvest_state.coeff_store.merge(path)
-        self.append_log("merged %s: +%d new, %d updated, %d total, %d rejected"
-                        % (os.path.basename(path), added, updated, total, rejected))
+        try:
+            res = harvest_state.coeff_store.merge(path)
+        except Exception as exc:
+            self.append_log("import of %s failed: %s" % (os.path.basename(path), exc))
+            return 0
+        self.append_log("merged %s: +%d new, %d total, %d rejected"
+                        % (os.path.basename(path), res.added, res.total, res.rejected))
+        for key, why in sorted(res.rejected_rows.items())[:20]:
+            self.append_log("  rejected %s: %s" % (key, why))
+        if res.conflicts:
+            self.append_log("  QUARANTINED seeds %s: they contradict rows already held; nothing "
+                            "was overwritten. Review them in the harvest report." % res.conflicts)
         self.refresh()
-        return added
+        return res.added
 
     #: next_action -> handler. Every action that offers a button must appear here.
     HANDLERS = {
@@ -352,7 +444,20 @@ class HarvestWindow(QtWidgets.QWidget):
     }
 
     def closeEvent(self, event):
-        """Never let this close with the game still modified without saying so."""
+        """Never let this close with the game still modified, or a job running, without saying so."""
+        if self.jobs.busy():
+            if self.jobs.name in harvest_runner.CANCEL_AT_BOUNDARY | harvest_runner.NOT_CANCELLABLE:
+                self._confirm("A job is still running",
+                              "%s is still running and must not be interrupted. Wait for it "
+                              "(or press Cancel for an install) and close afterwards." % self.jobs.name)
+                event.ignore()
+                return
+            if not self._confirm("A job is still running",
+                                 "%s is still running. Cancel it and quit?" % self.jobs.name):
+                event.ignore()
+                return
+            self.jobs.cancel()
+            self.jobs.wait(10000)
         st = self.state or harvest_state.detect()
         if st.game_modified and not self._confirm(
                 "Game files still modified",
@@ -423,9 +528,18 @@ def selftest():
             assert w.action_buttons[action].toolTip(), action
 
     # export -> import round trip. Uses a temp table so the real one is never touched.
+    #
+    # JWE3_CONFIG_DIR alone did NOT do that: the coefficient table is located by JWE3_COEFFS (or
+    # LOCALAPPDATA), so this used to export the user's real table and merge it back into itself.
     import tempfile
     old_cfg = os.environ.get("JWE3_CONFIG_DIR")
-    os.environ["JWE3_CONFIG_DIR"] = tempfile.mkdtemp()
+    old_coeffs = os.environ.get(harvest_state.coeff_store.ENV_COEFFS)
+    scratch = tempfile.mkdtemp()
+    os.environ["JWE3_CONFIG_DIR"] = scratch
+    os.environ[harvest_state.coeff_store.ENV_COEFFS] = os.path.join(scratch, "coeffs.json")
+    real_table = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+                              "JWE3VariantTools", "gradient_coefficients.json")
+    assert os.path.abspath(harvest_state.coeff_store.user_table()) != os.path.abspath(real_table)
     try:
         harvest_state._reset_caches()
         with tempfile.TemporaryDirectory() as td:
@@ -436,11 +550,14 @@ def selftest():
             added = w.import_harvest(out)
             assert isinstance(added, int) and added >= 0, added
     finally:
-        if old_cfg is None:
-            os.environ.pop("JWE3_CONFIG_DIR", None)
-        else:
-            os.environ["JWE3_CONFIG_DIR"] = old_cfg
+        for name, value in (("JWE3_CONFIG_DIR", old_cfg),
+                            (harvest_state.coeff_store.ENV_COEFFS, old_coeffs)):
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
         harvest_state._reset_caches()
+        harvest_state.coeff_store.rows(force=True)
 
     del w
     print("selftest ok")
