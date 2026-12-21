@@ -9,4 +9,8 @@ Each map is one square. 4K gives 4096 × 4096. The baker writes the primary UV0 
 
 The worker uses Cycles CPU with OSL and writes 16-bit RGB. It loads the largest layered LOD0 part from disk. Changes made only in the open scene are excluded. Lighting, pose and species viewer presets have no effect.
 
-Projection uses the stored MS2 bounding box, packed rest positions, UVs and tangent signs. Deinosuchus frame 13174 provided the coordinate reference. The baker uses extracted height textures. Game mip selection and screen derivatives can differ. Use this workflow for shared UVs only. Unique islands outside the primary square will repeat the first square. Negative UVs and triangles straddling the primary boundary are unsupported.
+Version 1.3.3 fixes steep normals. Earlier bakes flattened anything tilted past 45 degrees, mostly deep wrinkles and scale edges, so rebake maps made with 1.3.0 to 1.3.2. `diagnostics/check_bake_tilt.py` checks this in Blender.
+
+The full-size map holds the wrinkles at full strength. Seen from a distance, any baked normal map looks softer than the live layers because shrinking it averages normals, while the game averages heights first. In the Spinosaurus T-pose capture this hid about 5% of the fold depth. Do not raise the bake strength to compensate, as close-ups would then be too strong.
+
+Spinosaurus frames 8479 and 34537 confirm the projection centre and scale taken from the MS2 bounding box match the values the game uses. Projection uses the stored MS2 bounding box, packed rest positions, UVs and tangent signs. Deinosuchus frame 13174 provided the coordinate reference. The baker uses extracted height textures. Game mip selection and screen derivatives can differ. Use this workflow for shared UVs only. Unique islands outside the primary square will repeat the first square. Negative UVs and triangles straddling the primary boundary are unsupported.
