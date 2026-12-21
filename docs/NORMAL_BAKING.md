@@ -42,9 +42,15 @@ The base normal texture is weaker than the game on its own, because the scale la
 
 The worker uses Cycles CPU with OSL. Normals are 16-bit PNG, colour and roughness 8-bit PNG, layer data 16-bit float EXR. It loads the largest layered LOD0 part from disk. Changes made only in the open scene are excluded. Lighting, pose and species viewer presets have no effect.
 
+Skins that replace layer settings were checked on Herrerasaurus frame 9600 and Indoraptor frames 8365 and 9597 (2026-12-21, variant 00, pattern 00). Median colour error was 2.5, 4.8 and 4.7 of 255, and 4.2 instead of 2.7 on a 2K Herrerasaurus when the skin's settings were left out. Median normal error was 2.16, 3.42 and 3.09 degrees.
+
+The game can look rougher than `_Roughness`, mostly on scales, quills and claws. That is not in the map: the shader writes `max(roughness, max(|ddx N|², |ddy N|²)^0.333)` to stop shimmer, so it depends on the camera. With that rule added, Indoraptor's mean roughness error went from -0.028 to +0.003.
+
+Version 1.6.2 bakes bodies whose second side sits left of the first UV square, such as Indoraptor. Leave **Separate map per UV square** off for them, because UDIM has no number for that square. It also fixes normals that pointed into the body in tight creases, on 0.05% to 0.4% of the skin, so bake normal maps again. Colour and roughness maps from 1.6.1 are fine. `diagnostics/check_bake_tilt.py` covers this.
+
 Version 1.6.1 fixes thin dark lines in the colour and roughness maps where a layer's texture repeats, so bake those maps again. Normal maps never had them. It also takes 16 samples per pixel at 2K and 4 at 4K, because fine scratches broke into dots at 2K. Colour and roughness maps now take about two minutes at either size. The live layers now follow the skin's own layer settings, and the editor's **Layer colour weights** sliders update Blender. `diagnostics/check_layer_colour.py` and `diagnostics/check_skin_layers.py` cover this.
 
-Version 1.6.0 adds the colour and roughness maps. Normal maps made with 1.3.3 or later do not need rebaking. `diagnostics/check_layer_colour.py` and `diagnostics/check_baked_layers.py` cover the new maps.
+Version 1.6.0 adds the colour and roughness maps. `diagnostics/check_layer_colour.py` and `diagnostics/check_baked_layers.py` cover the new maps.
 
 Version 1.5.0 fixes bakes that failed with "Invalid tangent normals" on species with a layer warp texture, such as Deinosuchus and T. rex. Cycles sometimes returned garbage for that texture's derivative. Maps that baked with 1.3.3 and pass the check are fine: Deinosuchus, T. rex, Spinosaurus and Acrocanthosaurus came out the same. `diagnostics/check_warp_slopes.py` covers this.
 

@@ -20,6 +20,14 @@ class SharedUVTests(unittest.TestCase):
         validate_uv0(uv)
         np.testing.assert_array_equal(uv, copy)
 
+    def test_second_side_one_square_to_the_left(self):
+        """Indoraptor's second side sits at U -1..0, and repeats the same texture."""
+        validate_uv0(np.vstack([TRI, TRI - [1., 0.]]))
+
+    def test_face_across_the_left_edge_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "cross"):
+            validate_uv0(np.vstack([TRI, [[-.1, 0.], [.1, 0.], [.1, 1.]]]))
+
     def test_missing_or_clipped_primary_square(self):
         for u in (0.9, 1.2):
             with self.assertRaises(ValueError):
@@ -42,6 +50,10 @@ class UVSquareTests(unittest.TestCase):
         across = np.array([[1.9, 0.], [2.1, 0.], [2.1, 1.]])
         with self.assertRaisesRegex(ValueError, "cross"):
             uv_squares(np.vstack([TRI, across]))
+
+    def test_square_left_of_the_first_has_no_udim_number(self):
+        with self.assertRaisesRegex(ValueError, "Separate map per UV square"):
+            uv_squares(np.vstack([TRI, TRI - [1., 0.]]))
 
     def test_square_above_the_first_row_is_refused(self):
         with self.assertRaisesRegex(ValueError, "row"):

@@ -116,18 +116,22 @@ def bind_warp(mat, root, folder):
 
 
 def validate_uv0(original):
-    if not np.isfinite(original).all() or original.min() < -.0005:
-        raise ValueError("Expected non-negative Cobra UV tiles")
+    if not np.isfinite(original).all():
+        raise ValueError("Expected finite UV0 coordinates")
     faces = original.reshape(-1, 3, 2)
-    if not np.any((faces <= 1.0005).all(axis=(1, 2))):
+    if not np.any(((faces >= -.0005) & (faces <= 1.0005)).all(axis=(1, 2))):
         raise ValueError("No faces in the primary UV0 square")
-    if np.any((faces.min(axis=1) < .9995) & (faces.max(axis=1) > 1.0005)):
+    low, high = faces.min(axis=1), faces.max(axis=1)
+    if any(np.any((low < edge - .0005) & (high > edge + .0005)) for edge in (0, 1)):
         raise ValueError("UV0 faces cross the primary square boundary")
 
 
 def uv_squares(original):
     """List the horizontal UV0 squares the body uses, as whole U offsets from the primary square."""
     validate_uv0(original)
+    if original.min() < -.0005:
+        raise ValueError("This body uses UVs left of or below the first square, which UDIM cannot number. "
+                         "Turn off Separate map per UV square")
     faces = original.reshape(-1, 3, 2)
     low = np.floor(faces.min(axis=1) + .0005).astype(int)
     high = np.maximum(low, np.ceil(faces.max(axis=1) - .0005).astype(int) - 1)
@@ -179,6 +183,24 @@ def publish(pairs):
         for target in done:
             target.unlink()
         raise
+
+
+def keep_vertex_normal_side(tree, socket):
+    """Undo the flip Cycles gives a triangle that faces away from its own vertex normals.
+
+    Tight creases have such triangles. Undo it on the base normal, before the layer slopes are
+    added, or the slopes would end up reversed there.
+    """
+    normal = socket.links[0].from_socket
+    geometry = tree.nodes.new('ShaderNodeNewGeometry')
+    side = tree.nodes.new('ShaderNodeMapRange')          # back face 1 -> -1, front face 0 -> 1
+    side.inputs['To Min'].default_value, side.inputs['To Max'].default_value = 1, -1
+    turn = tree.nodes.new('ShaderNodeVectorMath')
+    turn.operation = 'SCALE'
+    tree.links.new(geometry.outputs['Backfacing'], side.inputs['Value'])
+    tree.links.new(normal, turn.inputs[0])
+    tree.links.new(side.outputs['Result'], turn.inputs['Scale'])
+    tree.links.new(turn.outputs[0], socket)
 
 
 def use_diffuse_surface(tree):
@@ -313,6 +335,7 @@ def run(folder, path, size, detail, directx, all_squares=False, colour=False, sk
         tree.links.new(geometry.outputs['Normal'], height.inputs['BaseNormal'])
     elif not tree.nodes[mat['jwe3_base_node']].node_tree.get('jwe3_has_normal'):
         raise ValueError("Missing base normal RG texture for combined bake")
+    keep_vertex_normal_side(tree, height.inputs['BaseNormal'])
     sockets, note = colour_sockets(mat, folder, skin, pattern) if colour else ({}, '')
     use_diffuse_surface(tree)
     surface = next(node for node in tree.nodes if node.type == 'OUTPUT_MATERIAL').inputs['Surface']
