@@ -124,6 +124,20 @@ def validate_uv0(original):
         raise ValueError("UV0 faces cross the primary square boundary")
 
 
+def use_diffuse_surface(tree):
+    """Bake through a Diffuse BSDF so Cycles records the normal unchanged.
+
+    Cycles bends a Principled normal steeper than 45 degrees to keep reflections valid, and the
+    NORMAL bake returns the bent value. See diagnostics/check_bake_tilt.py.
+    """
+    bsdf = next(node for node in tree.nodes if node.type == 'BSDF_PRINCIPLED')
+    normal = bsdf.inputs['Normal'].links[0].from_socket
+    diffuse = tree.nodes.new('ShaderNodeBsdfDiffuse')
+    tree.links.new(normal, diffuse.inputs['Normal'])
+    for link in list(bsdf.outputs[0].links):
+        tree.links.new(diffuse.outputs[0], link.to_socket)
+
+
 def run(folder, path, size, detail, directx):
     import bpy
     import blender_layer_nodes as nodes
@@ -186,6 +200,7 @@ def run(folder, path, size, detail, directx):
         tree.links.new(geometry.outputs['Normal'], height.inputs['BaseNormal'])
     elif not tree.nodes[mat['jwe3_base_node']].node_tree.get('jwe3_has_normal'):
         raise ValueError("Missing base normal RG texture for combined bake")
+    use_diffuse_surface(tree)
     image = bpy.data.images.new('Baked normal', size, size, alpha=False, float_buffer=True, is_data=True)
     image.colorspace_settings.name = 'Non-Color'
     target = tree.nodes.new('ShaderNodeTexImage')
