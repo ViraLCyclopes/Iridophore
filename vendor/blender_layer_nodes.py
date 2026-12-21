@@ -1153,6 +1153,14 @@ color projected_sample(string filename, vector q, vector weights,
     out.append("    output vector ProjectedDelta = vector(0.0))\n{\n")
     position = "WorldPosition" if native_relief else "P"
     out.append(_osl_projection_basis(position))
+    if screen_slopes:
+        # Cycles leaves the derivative of a linked warp texture unset, so Dx(warp3) is sometimes
+        # garbage. Treat the offset as constant across the footprint and differentiate its basis.
+        out.append('''
+    float warp_v = FlipBitangent > 0.5 ? -WarpOffset[1] : WarpOffset[1];
+    vector warp_dx = WarpOffset[0]*Dx(GameTangent) + warp_v*Dx(cross(raw_n, GameTangent));
+    vector warp_dy = WarpOffset[0]*Dy(GameTangent) + warp_v*Dy(cross(raw_n, GameTangent));
+''')
     out.append(r'''
     vector q = vector(-blender_q[0], blender_q[2], -blender_q[1])*PositionScale;
     normal game_n = normalize(normal(-blender_n[0], blender_n[2], -blender_n[1]));
@@ -1214,8 +1222,9 @@ color projected_sample(string filename, vector q, vector weights,
                        f"-gr2y_{ordinal}*weights[1]-gr1x_{ordinal}*weights[0])*{hscale:.9g};\n")
             if screen_slopes:
                 # Differentiate the warped rest coordinates, never the plane weights.
-                out.append(f"    vector lgp_{ordinal} = vector(dot(gq_{ordinal}, Dx(shifted_{ordinal})), "
-                           f"dot(gq_{ordinal}, Dy(shifted_{ordinal})), 0.0);\n")
+                warp_tile = f"{max(*tile, 1e-6):.9g}"
+                out.append(f"    vector lgp_{ordinal} = vector(dot(gq_{ordinal}, Dx(q) + warp_dx/{warp_tile}), "
+                           f"dot(gq_{ordinal}, Dy(q) + warp_dy/{warp_tile}), 0.0);\n")
             else:
                 out.append(f"    vector lgp_{ordinal} = transform(\"object\", \"common\", "
                            f"vector(-gq_{ordinal}[0], -gq_{ordinal}[2], gq_{ordinal}[1])"
@@ -2096,10 +2105,53 @@ def build(layers, mask_dir, mask_prefix, mat_name="JWE3_Layered", bump_distance=
     mat["jwe3_projection_position_scale"] = projection_position_scale
     mat["jwe3_projection_position_center"] = tuple(projection_position_center)
     mat["jwe3_layer_backend"] = backend
+    mat["jwe3_mask_prefix"] = mask_prefix
     layout(nt, dx=320, dy=260)
     _layout_tail(nt, prev, base)
     print(f"{mat.name}: {used} layers wired")
     return mat
+
+
+BAKED_NORMAL = "JWE3 Baked Normal"
+
+
+def use_baked_normal(mat, path):
+    """Take the material's normals from a baked OpenGL UV0 map instead of the live layer relief.
+
+    BOX projection cannot place a rotated projected layer the way the shader does. Against
+    Deinosuchus capture 24480 its relief scored no better than the base normal alone (4.15 degrees),
+    while the baked map scored 1.19. The layer nodes stay in place for colour and for going back.
+    """
+    clear_baked_normal(mat)
+    nt = mat.node_tree
+    bsdf = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
+    live = bsdf.inputs["Normal"].links
+    if live:
+        mat["jwe3_live_normal"] = live[0].from_node.name + "|" + live[0].from_socket.identifier
+    x, y = bsdf.location.x - 900, bsdf.location.y - 700
+    uv, tex, normal = [nt.nodes.new("ShaderNode" + kind) for kind in ("UVMap", "TexImage", "NormalMap")]
+    for i, (node, part) in enumerate(((uv, "UV"), (tex, "Image"), (normal, "Map"))):
+        node.name = node.label = f"{BAKED_NORMAL} {part}"
+        node.location = (x + 260 * i, y)
+    uv.uv_map = normal.uv_map = "UV0"
+    normal.space = "TANGENT"
+    tex.image = _img(path)
+    tex.extension = "REPEAT"
+    nt.links.new(uv.outputs["UV"], tex.inputs["Vector"])
+    nt.links.new(tex.outputs["Color"], normal.inputs["Color"])
+    nt.links.new(normal.outputs["Normal"], bsdf.inputs["Normal"])
+
+
+def clear_baked_normal(mat):
+    """Go back to the live layer relief."""
+    nt = mat.node_tree
+    for node in [n for n in nt.nodes if n.name.startswith(BAKED_NORMAL)]:
+        nt.nodes.remove(node)
+    if "jwe3_live_normal" in mat:
+        name, socket = mat["jwe3_live_normal"].rsplit("|", 1)
+        bsdf = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
+        nt.links.new(next(s for s in nt.nodes[name].outputs if s.identifier == socket), bsdf.inputs["Normal"])
+        del mat["jwe3_live_normal"]
 
 
 def preview_albedo(mat, on=True):

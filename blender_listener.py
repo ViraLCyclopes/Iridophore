@@ -325,6 +325,12 @@ def _build_on_object(object_name, mask_dir, mask_prefix, layers_json, base_diffu
     else:
         obj.data.materials.append(mat)
     obj.active_material = mat
+    # Every skin change rebuilds the material, so the choice of baked map lives on the object.
+    baked = bpy.path.abspath(obj.get("jwe3_baked_normal", ""))
+    if baked:
+        ok, message = use_baked_normal(obj.name, baked, mask_prefix)
+        if not ok:
+            print("  " + message)
 
     _current_mat = mat
     _current_grade = None      # fresh material: no grade spliced into it yet
@@ -335,6 +341,42 @@ def _build_on_object(object_name, mask_dir, mask_prefix, layers_json, base_diffu
                  if t.name.startswith("JWE3_Palette_") and t.users == 0]:
         bpy.data.node_groups.remove(tree)
     return mat
+
+
+def use_baked_normal(object_name, path, prefix):
+    """Point an object's JWE3 layer material at a baked normal map. Returns (ok, message).
+
+    `prefix` is the body the map was baked from, so another dinosaur's map is refused.
+    """
+    import bpy
+    sys.path.insert(0, _parent_dir())
+    import blender_layer_nodes
+
+    obj = bpy.data.objects.get(object_name)
+    mat = obj.active_material if obj is not None and obj.type == "MESH" else None
+    if mat is None or "jwe3_mask_prefix" not in mat:
+        return False, "Select a body with a JWE3 layer material first"
+    if mat["jwe3_mask_prefix"].lower() != prefix.lower():
+        return False, "This map is for %s, not %s" % (prefix, mat["jwe3_mask_prefix"])
+    path = os.path.abspath(bpy.path.abspath(path))
+    if not os.path.isfile(path):
+        return False, "Baked normal not found, using layer relief: %s" % path
+    blender_layer_nodes.use_baked_normal(mat, path)
+    obj["jwe3_baked_normal"] = path
+    return True, "%s uses %s" % (obj.name, os.path.basename(path))
+
+
+def clear_baked_normal(object_name):
+    """Return an object's material to the live layer relief."""
+    import bpy
+    sys.path.insert(0, _parent_dir())
+    import blender_layer_nodes
+
+    obj = bpy.data.objects[object_name]
+    if "jwe3_baked_normal" in obj:
+        del obj["jwe3_baked_normal"]
+    if obj.active_material is not None and obj.active_material.node_tree is not None:
+        blender_layer_nodes.clear_baked_normal(obj.active_material)
 
 
 def _cmd_build(cmd):
@@ -1476,7 +1518,7 @@ def _register_ui():
     bpy.utils.register_class(JWE3_OT_apply_variant_all)
     _ui_classes.append(JWE3_OT_apply_variant_all)
 
-    from bpy_extras.io_utils import ExportHelper
+    from bpy_extras.io_utils import ExportHelper, ImportHelper
 
     class JWE3_OT_bake_layers(bpy.types.Operator, ExportHelper):
         """Bake the largest layered LOD0 body from an extracted species folder in background Blender"""
@@ -1496,6 +1538,9 @@ def _register_ui():
             description="Off: one map that both sides share, for painting in Substance Painter. "
                         "On: name.1001.png, name.1002.png and so on, so each side keeps the exact "
                         "scales it has in game")
+        use_result: bpy.props.BoolProperty(name="Use in the live material", default=True,
+            description="Show the finished map on the selected body. Needs base + layers, OpenGL "
+                        "and a single shared map")
         _timer = None
         _process = None
 
@@ -1529,6 +1574,11 @@ def _register_ui():
                 command.append("--directx")
             if self.all_squares:
                 command.append("--all-squares")
+            # The user may select something else while the bake runs.
+            obj = context.active_object
+            single = self.mode == "ALL" and self.convention == "GL" and not self.all_squares
+            self._target = obj.name if self.use_result and single and obj is not None else None
+            self._output = output
             self._log = tempfile.TemporaryFile()
             try:
                 self._process = subprocess.Popen(command, stdout=self._log, stderr=subprocess.STDOUT,
@@ -1570,12 +1620,56 @@ def _register_ui():
                 print("\n".join(lines[-25:]))
                 result = next((s for s in reversed(lines) if "Error:" in s and
                                not s.startswith("Error: script failed")), "Bake failed. See console")
+            elif self._target:
+                prefix = result[len("BAKED "):].split(" | ")[0]
+                applied, message = use_baked_normal(self._target, self._output, prefix)
+                result += " | " + message
             context.scene.jwe3_last_report = result
             self.report({'INFO'} if ok else {'ERROR'}, result)
             return {'FINISHED'} if ok else {'CANCELLED'}
 
     bpy.utils.register_class(JWE3_OT_bake_layers)
     _ui_classes.append(JWE3_OT_bake_layers)
+
+    class JWE3_OT_use_baked_normal(bpy.types.Operator, ImportHelper):
+        """Show a baked OpenGL normal map on the selected body in place of the live layer relief"""
+        bl_idname = "jwe3.use_baked_normal"
+        bl_label = "Use Baked Normal"
+        bl_options = {'REGISTER', 'UNDO'}
+        filename_ext = ".png"
+        filter_glob: bpy.props.StringProperty(default="*.png", options={'HIDDEN'})
+
+        @classmethod
+        def poll(cls, context):
+            obj = context.active_object
+            return (obj is not None and obj.type == "MESH" and obj.active_material is not None
+                    and "jwe3_mask_prefix" in obj.active_material)
+
+        def execute(self, context):
+            obj = context.active_object
+            ok, message = use_baked_normal(obj.name, self.filepath, obj.active_material["jwe3_mask_prefix"])
+            context.scene.jwe3_last_report = message
+            self.report({'INFO'} if ok else {'ERROR'}, message)
+            return {'FINISHED'} if ok else {'CANCELLED'}
+
+    class JWE3_OT_clear_baked_normal(bpy.types.Operator):
+        """Go back to the live layer relief"""
+        bl_idname = "jwe3.clear_baked_normal"
+        bl_label = "Use Layer Relief"
+        bl_options = {'REGISTER', 'UNDO'}
+
+        @classmethod
+        def poll(cls, context):
+            return context.active_object is not None and "jwe3_baked_normal" in context.active_object
+
+        def execute(self, context):
+            clear_baked_normal(context.active_object.name)
+            context.scene.jwe3_last_report = "%s uses the live layer relief" % context.active_object.name
+            return {'FINISHED'}
+
+    for cls in (JWE3_OT_use_baked_normal, JWE3_OT_clear_baked_normal):
+        bpy.utils.register_class(cls)
+        _ui_classes.append(cls)
 
     class JWE3_PT_variants(bpy.types.Panel):
         bl_label = "JWE3 Variants"
@@ -1594,6 +1688,10 @@ def _register_ui():
             col.separator()
             col.operator("jwe3.apply_variant_all", icon="MATERIAL")
             col.operator("jwe3.bake_layers", icon="IMAGE_DATA")
+            row = col.row(align=True)
+            row.operator("jwe3.use_baked_normal", icon="NORMALS_FACE")
+            if JWE3_OT_clear_baked_normal.poll(context):
+                row.operator("jwe3.clear_baked_normal", text="", icon="X")
             if sc.jwe3_last_report:
                 col.separator()
                 import textwrap
