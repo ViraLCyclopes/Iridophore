@@ -2,6 +2,7 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
@@ -124,6 +125,43 @@ def validate_uv0(original):
         raise ValueError("UV0 faces cross the primary square boundary")
 
 
+def uv_squares(original):
+    """List the horizontal UV0 squares the body uses, as whole U offsets from the primary square."""
+    validate_uv0(original)
+    faces = original.reshape(-1, 3, 2)
+    low = np.floor(faces.min(axis=1) + .0005).astype(int)
+    high = np.maximum(low, np.ceil(faces.max(axis=1) - .0005).astype(int) - 1)
+    if high[:, 1].any():
+        raise ValueError("Expected a single row of UV0 squares")
+    if np.any(low != high):
+        raise ValueError("UV0 faces cross a square boundary")
+    return np.unique(low[:, 0]).tolist()
+
+
+def square_paths(path, squares):
+    """Several squares take Blender's UDIM numbers, so Blender can load them as one tiled image."""
+    if len(squares) == 1:
+        return {squares[0]: path}
+    stem = re.sub(r'\.10(0[1-9]|10)$', '', path.stem)
+    return {square: path.with_name(f"{stem}.{1001 + square}{path.suffix}") for square in squares}
+
+
+def publish(pairs):
+    """Move finished maps into place together. Never replace an existing map."""
+    done = []
+    try:
+        for source, target in pairs:
+            if os.name == 'nt':
+                os.rename(source, target)  # Windows refuses to overwrite an existing file.
+            else:
+                os.link(source, target)
+            done.append(target)
+    except OSError:
+        for target in done:
+            target.unlink()
+        raise
+
+
 def use_diffuse_surface(tree):
     """Bake through a Diffuse BSDF so Cycles records the normal unchanged.
 
@@ -138,7 +176,7 @@ def use_diffuse_surface(tree):
         tree.links.new(diffuse.outputs[0], link.to_socket)
 
 
-def run(folder, path, size, detail, directx):
+def run(folder, path, size, detail, directx, all_squares=False):
     import bpy
     import blender_layer_nodes as nodes
     import layer_chain
@@ -187,6 +225,14 @@ def run(folder, path, size, detail, directx):
     scene.cycles.samples = 1
     scene.cycles.use_denoising = False
     obj, uv = make_mesh(part.mesh, scene)
+    outputs = {0: path}
+    if all_squares:
+        original = np.empty((len(obj.data.loops), 2), dtype='f')
+        obj.data.uv_layers['UV0'].data.foreach_get('uv', original.ravel())
+        outputs = square_paths(path, uv_squares(original))
+        taken = [target.name for target in outputs.values() if target.exists()]
+        if taken:
+            raise ValueError("Already exists: " + ", ".join(taken))
     mat = nodes.build(layers, str(folder), prefix, mat_name='LayerBake', fgm_path=fgm,
                       projection_position_scale=1/radius, projection_position_center=centre,
                       gradient_scale=radius, projection_object=obj, captured_warp=(0, 0, 0),
@@ -206,12 +252,6 @@ def run(folder, path, size, detail, directx):
     target = tree.nodes.new('ShaderNodeTexImage')
     target.image = image
     tree.nodes.active = target
-    result = bpy.ops.object.bake(type='NORMAL', normal_space='TANGENT', normal_r='POS_X',
-                                 normal_g='NEG_Y' if directx else 'POS_Y', normal_b='POS_Z',
-                                 uv_layer=uv, margin=round(12 * size / 4096), margin_type='EXTEND',
-                                 use_selected_to_active=False, use_clear=True)
-    if result != {'FINISHED'}:
-        raise RuntimeError("Cycles could not bake the normal map")
     settings = scene.render.image_settings
     settings.file_format = 'PNG'
     settings.color_mode = 'RGB'
@@ -221,21 +261,33 @@ def run(folder, path, size, detail, directx):
     scene.view_settings.exposure = 0
     scene.view_settings.gamma = 1
     scene.render.dither_intensity = 0
-    pixels = np.empty(size * size * 4, dtype='f')
-    image.pixels.foreach_get(pixels)
-    if (not np.isfinite(pixels).all() or np.mean(pixels[2::4] < .5) > .05
-            or np.ptp(pixels[0::4]) < .001 and np.ptp(pixels[1::4]) < .001):
-        raise ValueError("Invalid tangent normals. Check mesh normals and UV layout")
-    del pixels
     with tempfile.TemporaryDirectory(dir=path.parent) as temp:
-        png = Path(temp) / 'normal.png'
-        image.save_render(str(png), scene=scene)
-        # Publish only a finished file, never replace an existing map.
-        if os.name == 'nt':
-            os.rename(png, path)  # Windows refuses to overwrite an existing file.
-        else:
-            os.link(png, path)
-    print(f"BAKED {prefix} | {size} x {size} | {used} layers | UV0 Repeat", flush=True)
+        finished = []
+        for square, output in outputs.items():
+            if square:
+                # Slide this square over the bake target. The material still reads the original UVs.
+                layer = obj.data.uv_layers.get('Bake square') or obj.data.uv_layers.new(name='Bake square')
+                layer.data.foreach_set('uv', (original - np.float32([square, 0])).ravel())
+                obj.data.update()
+                uv = layer.name
+            result = bpy.ops.object.bake(type='NORMAL', normal_space='TANGENT', normal_r='POS_X',
+                                         normal_g='NEG_Y' if directx else 'POS_Y', normal_b='POS_Z',
+                                         uv_layer=uv, margin=round(12 * size / 4096), margin_type='EXTEND',
+                                         use_selected_to_active=False, use_clear=True)
+            if result != {'FINISHED'}:
+                raise RuntimeError("Cycles could not bake the normal map")
+            pixels = np.empty(size * size * 4, dtype='f')
+            image.pixels.foreach_get(pixels)
+            if (not np.isfinite(pixels).all() or np.mean(pixels[2::4] < .5) > .05
+                    or np.ptp(pixels[0::4]) < .001 and np.ptp(pixels[1::4]) < .001):
+                raise ValueError("Invalid tangent normals. Check mesh normals and UV layout")
+            del pixels
+            png = Path(temp) / f'normal{square}.png'
+            image.save_render(str(png), scene=scene)
+            finished.append((png, output))
+        publish(finished)
+    names = ", ".join(output.name for output in outputs.values())
+    print(f"BAKED {prefix} | {size} x {size} | {used} layers | {names}", flush=True)
 
 
 if __name__ == '__main__':
@@ -255,5 +307,7 @@ if __name__ == '__main__':
     parser.add_argument('--size', type=int, choices=(256, 2048, 4096, 8192), default=4096)
     parser.add_argument('--detail', action='store_true')
     parser.add_argument('--directx', action='store_true')
+    parser.add_argument('--all-squares', action='store_true')
     args = parser.parse_args(sys.argv[sys.argv.index('--') + 1:])
-    run(args.folder.resolve(), args.output.resolve(), args.size, args.detail, args.directx)
+    run(args.folder.resolve(), args.output.resolve(), args.size, args.detail, args.directx,
+        args.all_squares)

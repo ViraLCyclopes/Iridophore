@@ -1492,6 +1492,10 @@ def _register_ui():
             ("DETAIL", "Layers only", "Relief on the untextured body")])
         convention: bpy.props.EnumProperty(name="Normal format", items=[
             ("GL", "OpenGL (+Y)", "Use in Blender"), ("DX", "DirectX (-Y)", "Invert green")])
+        all_squares: bpy.props.BoolProperty(name="Separate map per UV square (UDIM)", default=False,
+            description="Off: one map that both sides share, for painting in Substance Painter. "
+                        "On: name.1001.png, name.1002.png and so on, so each side keeps the exact "
+                        "scales it has in game")
         _timer = None
         _process = None
 
@@ -1523,6 +1527,8 @@ def _register_ui():
                 command.append("--detail")
             if self.convention == "DX":
                 command.append("--directx")
+            if self.all_squares:
+                command.append("--all-squares")
             self._log = tempfile.TemporaryFile()
             try:
                 self._process = subprocess.Popen(command, stdout=self._log, stderr=subprocess.STDOUT,
