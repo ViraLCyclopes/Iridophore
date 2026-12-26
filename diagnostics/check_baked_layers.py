@@ -69,7 +69,7 @@ with tempfile.TemporaryDirectory() as temp:
     # A skin that changes a layer cannot be shown by maps baked for another skin.
     changed = Path(temp) / 'changed.fgm'
     text = Path(skin).read_text(encoding='utf-8')
-    start = text.index('name="u_baseColourContrast6"')
+    start = text.index('name="u_globalColourWeight6"')
     begin = text.index('<value>', start) + 7
     changed.write_text(text[:begin] + '0.11' + text[text.index('</value>', begin):], encoding='utf-8')
     live.use_baked_normal(obj.name, baked, prefix)

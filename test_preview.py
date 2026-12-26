@@ -118,6 +118,54 @@ class MaskResolution(Scratch):
         self.assertIsNone(pa.masks_match_species(None, "Baryonyx"))
 
 
+class LayersFollowTheSex(Scratch):
+    """The library holds one sex of most species. Another sex has its own scales and colours."""
+
+    def make_layers(self, name):
+        open(os.path.join(self.bary, name + ".dinosaurmateriallayers"), "wb").close()
+
+    def resolve(self, sex, **kw):
+        with mock.patch.object(pa, "generate_layers_json", return_value="made.json") as make:
+            return pa.resolve_assets("Baryonyx", sex, model_dir=self.bary, **kw), make
+
+    def test_missing_sex_is_made_from_the_models_folder(self):
+        self.make_layers("baryonyx_juvenile_layers")
+        res, make = self.resolve("Juvenile")
+        make.assert_called_once_with("Baryonyx", "Juvenile", folder=self.bary)
+        self.assertEqual((res["layers_json"], res["layers_note"]), ("made.json", ""))
+
+    def test_a_file_without_a_sex_in_its_name_belongs_to_the_model_beside_it(self):
+        self.make_layers("baryonyx_layers")
+        self.assertEqual(self.resolve("Male")[0]["layers_json"], "made.json")
+
+    def test_another_sexs_layers_are_never_used_silently(self):
+        for prepare in (lambda: None, lambda: self.make_layers("baryonyx_female_layers")):
+            prepare()
+            res, make = self.resolve("Male")
+            make.assert_not_called()
+            self.assertEqual(os.path.basename(res["layers_json"]), "Baryonyx_Female.json")
+            self.assertIn("Female layers on a Male", res["layers_note"])
+
+    def test_looking_without_building_makes_nothing_but_still_says_so(self):
+        self.make_layers("baryonyx_juvenile_layers")
+        res, make = self.resolve("Juvenile", allow_generate=False)
+        make.assert_not_called()
+        self.assertIn("Juvenile", res["layers_note"])
+
+    def test_the_right_sex_needs_no_note(self):
+        res, make = self.resolve("Female")
+        make.assert_not_called()
+        self.assertEqual(res["layers_note"], "")
+
+    def test_male_is_not_found_inside_female(self):
+        pa.vendor_path()
+        import layer_chain
+        self.make_layers("baryonyx_female_layers")
+        self.make_layers("baryonyx_male_layers")
+        for sex in ("Male", "Female"):
+            self.assertIn("_%s_" % sex.lower(), os.path.basename(layer_chain.find_layers_file(self.bary, sex)))
+
+
 class FakeBridge:
     def __init__(self):
         self.builds, self.pushes, self._object, self.last_error = [], [], None, None

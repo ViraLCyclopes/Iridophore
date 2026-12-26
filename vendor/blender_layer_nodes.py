@@ -89,15 +89,6 @@ ARRAY_PREFIX = "swatch_anky_ankylo_backplates"
 # the model-derived value: object position is centred and divided by the model radius before tile.
 DEFAULT_PROJECTION_POSITION_SCALE = 1.0
 
-# Blender's BOX mode performs the three projected samples inside one texture node.  A modest
-# blend avoids the hard plane boundaries produced by 0.0 without expanding every projected
-# layer into nine texture nodes. A 2026-08-22 OptiX isolation proved that the normal/weight maths,
-# three-sample mixer and each transformed plane work separately, but keeping a SECOND transformed
-# plane live makes the full material black. That strongly indicates local Cycles shader-stack
-# pressure (not total node count), although no compiler message was captured. Node groups are
-# inlined and do not change the result. BOX is therefore the compact production approximation.
-PROJECTION_BLEND = 0.25
-
 SHARPNESS = 2.0e4       # %1885: (h*B - prevHeight*A) * 20000
 
 # `%97` -- a per-draw float at byte 44 of the material block (handle %12, index %60), sitting
@@ -309,6 +300,8 @@ SHARED_GROUP_NAMES = {
     "blend_group": "JWE3_LayerBlend",
     "satcon_group": "JWE3_SatContrast",
     "roughness_overlay_group": "JWE3_RoughnessOverlay",
+    "projection_group": "JWE3_Projection",
+    "plane_blend_group": "JWE3_PlaneBlend",
 }
 
 
@@ -472,41 +465,105 @@ def roughness_overlay_group():
 
 # --------------------------------------------------------------------------- the stack
 
-def _layer_uv(nt, uv_out, p, x, y):
-    """Tile, offset and rotate the mesh UV into one layer's swatch space.
+def _swatch_uv(nt, source, p, mesh_uv, x, y):
+    """Tile, offset and rotate the mesh UV, or one projection plane, into a layer's swatch space.
+
+    The shader's steps (`projected_uv` and `layer_uv` in `_OSL_COORDINATES`), in game texture space:
 
         a = (uv - pUVOffset) * pUVTile
-        p = rotate(a - pivot, angle) + pivot,  pivot = (rotPos.x, rotPos.y - 1)
+        p = rotate(a - pivot, angle) + pivot,  pivot = pUVRotationPosition, or y - 1 for mesh UVs
 
     `pUVRotationAngle` is a FRACTION OF 180 DEGREES, not radians (%1846-%1850 hold precomputed
     sin/cos; Spinosaurus layer 4 has angle -0.49 and the GPU block holds cos 0.03141 = cos(-0.49pi)).
     The -1 on the pivot's v is %1840 and is easy to miss.
+
+    Blender's V runs the other way, so the turn is by -angle and the V terms change sign. That folds
+    into one Mapping node: scale, turn, move. Checked against the shader by check_live_projection.
     """
     off = p.get("pUVOffset", [0.0, 0.0])
     tile = p.get("pUVTile", [1.0, 1.0])
-    rot = p.get("pUVRotationPosition", [0.0, 0.0])
-    ang = p.get("pUVRotationAngle", [0.0])[0] * math.pi
-    px, py = rot[0], rot[1] - 1.0
+    pivot = p.get("pUVRotationPosition", [0.0, 0.0])
+    angle = -p.get("pUVRotationAngle", [0.0])[0] * math.pi
+    a = -off[0] * tile[0] - pivot[0]
+    # Mesh V arrives as 1 - v. A projection plane arrives as -v (see `projection_group`).
+    b = (off[1] - 1.0) * tile[1] + pivot[1] - 1.0 if mesh_uv else off[1] * tile[1] + pivot[1]
+    node = nt.nodes.new("ShaderNodeMapping")
+    node.location = (x, y)
+    nt.links.new(source, node.inputs["Vector"])
+    node.inputs["Scale"].default_value = (tile[0], tile[1], 0.0)
+    node.inputs["Rotation"].default_value = (0.0, 0.0, angle)
+    node.inputs["Location"].default_value = (
+        a * math.cos(angle) - b * math.sin(angle) + pivot[0],
+        a * math.sin(angle) + b * math.cos(angle) - pivot[1], 0.0)
+    return node.outputs[0]
 
-    pre = nt.nodes.new("ShaderNodeVectorMath")     # uv*tile - off*tile - pivot
-    pre.operation = "MULTIPLY_ADD"
-    pre.location = (x, y)
-    nt.links.new(uv_out, pre.inputs[0])
-    pre.inputs[1].default_value = (tile[0], tile[1], 1.0)
-    pre.inputs[2].default_value = (-off[0] * tile[0] - px, -off[1] * tile[1] - py, 0.0)
 
-    rotn = nt.nodes.new("ShaderNodeVectorRotate")
-    rotn.rotation_type = "Z_AXIS"
-    rotn.location = (x + 190, y)
-    nt.links.new(pre.outputs[0], rotn.inputs["Vector"])
-    rotn.inputs["Angle"].default_value = ang
+PLANES = ("Top", "Side", "End")
 
-    post = nt.nodes.new("ShaderNodeVectorMath")
-    post.operation = "ADD"
-    post.location = (x + 380, y)
-    nt.links.new(rotn.outputs[0], post.inputs[0])
-    post.inputs[1].default_value = (px, py, 0.0)
-    return post.outputs[0]
+
+def projection_group():
+    """Split a position into the shader's three planes, with its weight for each.
+
+    Shader 0300 samples (-X,-Z)*|Ny|, (-Z,-Y)*|Nx| and (-X,-Y)*|Nz| in game space, and Blender holds
+    game (X,Y,Z) as (-X,-Z,Y). V is negated here to suit Blender's images.
+    """
+    g, gin, gout = _new_group(
+        "JWE3_Projection", [("Position", "NodeSocketVector"), ("Normal", "NodeSocketVector")],
+        [(name, "NodeSocketVector") for name in PLANES + ("Weights",)])
+    m = _mk(g)
+    split = g.nodes.new("ShaderNodeSeparateXYZ")
+    g.links.new(gin.outputs["Position"], split.inputs[0])
+    x, y, z = split.outputs
+    for name, u, v in (("Top", x, m("MULTIPLY", y, -1.0)), ("Side", y, z), ("End", x, z)):
+        g.links.new(m(None, u, v, kind="ShaderNodeCombineXYZ"), gout.inputs[name])
+
+    def vec(op, *args):
+        return m(op, *args, kind="ShaderNodeVectorMath")
+    size = vec("ABSOLUTE", vec("NORMALIZE", gin.outputs["Normal"]))
+    raw = vec("MULTIPLY", vec("SUBTRACT", size, (0.5735764503,) * 3), (4.0720658302,) * 3)
+    raw = vec("MINIMUM", vec("MAXIMUM", raw, (0.0,) * 3), (1.0,) * 3)
+    total = vec("DOT_PRODUCT", raw, (1.0,) * 3).node.outputs["Value"]
+    g.links.new(vec("DIVIDE", raw, m("MAXIMUM", total, 1.0e-8)), gout.inputs["Weights"])
+    return layout(g)
+
+
+def plane_blend_group():
+    """Mix the three planes' samples: Blender normal Z weighs Top, X weighs Side and Y weighs End."""
+    g, gin, gout = _new_group(
+        "JWE3_PlaneBlend", [(name, "NodeSocketColor") for name in PLANES] + [("Weights", "NodeSocketVector")],
+        [("Color", "NodeSocketColor")])
+    m = _mk(g)
+    split = g.nodes.new("ShaderNodeSeparateXYZ")
+    g.links.new(gin.outputs["Weights"], split.inputs[0])
+    side, end, top = split.outputs
+    out = (0.0, 0.0, 0.0)
+    for name, weight in zip(PLANES, (top, side, end)):
+        out = m("MULTIPLY_ADD", gin.outputs[name], weight, out, kind="ShaderNodeVectorMath")
+    g.links.new(out, gout.inputs["Color"])
+    return layout(g)
+
+
+def _swatch_sample(g, image, uvs, weights, x, y, name=None):
+    """One layer texture: a single sample on mesh UVs, or the three planes mixed by the shader's weights."""
+    samples = []
+    for i, uv in enumerate(uvs):
+        tex = g.nodes.new("ShaderNodeTexImage")
+        tex.image = image
+        tex.extension = "REPEAT"
+        tex.location = (x - 300 * (len(uvs) > 1), y - 60 * i)
+        g.links.new(uv, tex.inputs["Vector"])
+        samples.append(tex)
+    node = samples[0]
+    if len(samples) > 1:
+        node = g.nodes.new("ShaderNodeGroup")
+        node.node_tree = _shared(plane_blend_group)
+        node.location = (x, y)
+        for tex, plane in zip(samples, PLANES):
+            g.links.new(tex.outputs["Color"], node.inputs[plane])
+        g.links.new(weights, node.inputs["Weights"])
+    if name:
+        node.name = name
+    return node.outputs["Color"]
 
 
 def _projection_position(nt, object_out, position_scale, position_center, x, y):
@@ -529,32 +586,6 @@ def _projection_position(nt, object_out, position_scale, position_center, x, y):
     nt.links.new(centre.outputs[0], scale.inputs[0])
     scale.inputs[3].default_value = position_scale
     return scale.outputs[0]
-
-
-def _layer_projection(nt, projection_position, p, x, y):
-    """Apply one layer's tile/offset/rotation to shared normalised object position."""
-    off = p.get("pUVOffset", [0.0, 0.0])
-    tile = p.get("pUVTile", [1.0, 1.0])
-    pivot = p.get("pUVRotationPosition", [0.0, 0.0])
-    angle = p.get("pUVRotationAngle", [0.0])[0] * math.pi
-    pre = nt.nodes.new("ShaderNodeVectorMath")
-    pre.operation = "MULTIPLY_ADD"
-    pre.location = (x, y)
-    nt.links.new(projection_position, pre.inputs[0])
-    pre.inputs[1].default_value = (tile[0], tile[1], max(tile))
-    pre.inputs[2].default_value = (-off[0] * tile[0] - pivot[0],
-                                   -off[1] * tile[1] - pivot[1], 0.0)
-    rot = nt.nodes.new("ShaderNodeVectorRotate")
-    rot.rotation_type = "Z_AXIS"
-    rot.location = (x + 190, y)
-    nt.links.new(pre.outputs[0], rot.inputs["Vector"])
-    rot.inputs["Angle"].default_value = angle
-    post = nt.nodes.new("ShaderNodeVectorMath")
-    post.operation = "ADD"
-    post.location = (x + 380, y)
-    nt.links.new(rot.outputs[0], post.inputs[0])
-    post.inputs[1].default_value = (pivot[0], pivot[1], 0.0)
-    return post.outputs[0]
 
 
 _SWATCH_LOOKUP = {}
@@ -1516,10 +1547,11 @@ def layer_group(L, mask_path, name, projection_position_scale=DEFAULT_PROJECTION
     # pUVTile is exactly 2.5, so 1/2.5 = 0.4 was the reciprocal all along, not a ceiling.
     # The shader itself computes max(tile) at %922 for the LOD, so this is the CPU uploading the
     # reciprocal of the same quantity: displacement stays proportional to feature size.
-    norm = 1.0 / max(max(tile), 1e-6)
+    # `_osl_height_params` divides by it.
     g, gin, gout = _new_group(
         name,
-        [("UV", "NodeSocketVector"), ("ProjectionPosition", "NodeSocketVector"),
+        [("UV", "NodeSocketVector"),
+         *[("Projection" + name, "NodeSocketVector") for name in PLANES + ("Weights",)],
          ("PrevHeight", "NodeSocketFloat"),
          ("PrevBump", "NodeSocketFloat"), ("PrevAlbedo", "NodeSocketColor"),
          ("PrevRough", "NodeSocketFloat"), ("PrevWeight", "NodeSocketFloat")],
@@ -1529,8 +1561,9 @@ def layer_group(L, mask_path, name, projection_position_scale=DEFAULT_PROJECTION
     gin.location, gout.location = (-1200, 0), (900, 0)
     m = _mk(g)
     projected = bool(p.get("pUVEnableProjection", [0])[0])
-    luv = (_layer_projection(g, gin.outputs["ProjectionPosition"], p, -1000, 500)
-           if projected else _layer_uv(g, gin.outputs["UV"], p, -1000, 500))
+    sources = [gin.outputs["Projection" + name] for name in PLANES] if projected else [gin.outputs["UV"]]
+    uvs = [_swatch_uv(g, source, p, not projected, -1000, 500 - 60 * i) for i, source in enumerate(sources)]
+    weights = gin.outputs["ProjectionWeights"]
 
     mtex = g.nodes.new("ShaderNodeTexImage")
     mtex.image = _img(mask_path)
@@ -1541,19 +1574,10 @@ def layer_group(L, mask_path, name, projection_position_scale=DEFAULT_PROJECTION
     # ---- height, two accumulators through one blend factor
     hp = _slice_path(L, "pHeightTexture")
     if hp:
-        himage = _mip_img(hp, HEIGHT_MIP)
-        htex = g.nodes.new("ShaderNodeTexImage")
-        htex.image = himage
-        htex.extension = "REPEAT"
-        htex.location = (-450, 500)
-        if projected:
-            htex.projection = "BOX"
-            htex.projection_blend = PROJECTION_BLEND
-        g.links.new(luv, htex.inputs["Vector"])
-        hcolour = htex.outputs["Color"]
+        hcolour = _swatch_sample(g, _mip_img(hp, HEIGHT_MIP), uvs, weights, -450, 500)
         # %977-%978: sample * (%896 * %97) * pHeightScale
         #
-        # `norm` FEEDS BOTH ACCUMULATORS, AND THAT IS CORRECT. Do not "fix" it.
+        # `norm`, 1 / max(tile) in h_scale, FEEDS BOTH ACCUMULATORS, AND THAT IS CORRECT. Do not "fix" it.
         #
         # 2026-08-07 I split them -- bump keeping norm, LayerHeight taking the raw pHeightScale --
         # on the theory that feature-size normalisation is a displacement concern with no meaning
@@ -1568,8 +1592,9 @@ def layer_group(L, mask_path, name, projection_position_scale=DEFAULT_PROJECTION
         # by the measurement. See [[verify-measurement-apparatus]].
         #
         # The reciprocal keeps the palette parameter in a sane range; that is what it is for.
-        h_bump = m("MULTIPLY", hcolour,
-                   p.get("pHeightScale", [0.0])[0] * norm * HEIGHT_SCALE)
+        # The PNG holds a signed byte biased by 128, so 0..1 stands for -1..1 (`signed_height`).
+        h_scale, h_offset = _osl_height_params(p, tile, L.get("material_height_scale", 1.0))
+        h_bump = m("MULTIPLY_ADD", hcolour, h_scale * 255.0 / 127.0, -h_scale * 128.0 / 127.0)
         # %979-%980: %97 * 0.01 * blockHeightOffset, and the block stores pHeightOffset RAW,
         # so this term really is a hundredth of the FGM value.
         #
@@ -1578,7 +1603,7 @@ def layer_group(L, mask_path, name, projection_position_scale=DEFAULT_PROJECTION
         # raw value to within 2.4e-4 relative (0.14001 vs 0.14, 0.23999 vs 0.24, ...). Zero votes
         # for x100. Do not "fix" the 0.01 away: an earlier attempt, based on a vacuous check that
         # had only ever run on layers whose offset is 0, turned the whole animal brown.
-        h_full = m("ADD", h_bump, p.get("pHeightOffset", [0.0])[0] * 0.01 * HEIGHT_SCALE)
+        h_full = m("ADD", h_bump, h_offset)
     else:
         h_bump = h_full = 0.0
 
@@ -1606,16 +1631,7 @@ def layer_group(L, mask_path, name, projection_position_scale=DEFAULT_PROJECTION
     sn.name = "JWE3 Layer Colour"
     sn.location = (200, 150)
     if dp:
-        dimage = _img(dp, noncolor=False)
-        dtex = g.nodes.new("ShaderNodeTexImage")
-        dtex.name = "JWE3 Layer Diffuse"
-        dtex.image = dimage
-        dtex.extension = "REPEAT"
-        dtex.location = (-450, 150)
-        if projected:
-            dtex.projection = "BOX"
-            dtex.projection_blend = PROJECTION_BLEND
-        g.links.new(luv, dtex.inputs["Vector"])
+        _swatch_sample(g, _img(dp, noncolor=False), uvs, weights, -450, 150, "JWE3 Layer Diffuse")
     else:
         sn.inputs["Color"].default_value = (0.5, 0.5, 0.5, 1.0)   # %2102-%2104 fallback
     amix = g.nodes.new("ShaderNodeMix")
@@ -1634,16 +1650,7 @@ def layer_group(L, mask_path, name, projection_position_scale=DEFAULT_PROJECTION
     g.links.new(blend, rmix.inputs["Factor"])
     g.links.new(gin.outputs["PrevRough"], rmix.inputs[2])
     if pp:
-        pimage = _img(pp)
-        ptex = g.nodes.new("ShaderNodeTexImage")
-        ptex.image = pimage
-        ptex.extension = "REPEAT"
-        ptex.location = (-450, -200)
-        if projected:
-            ptex.projection = "BOX"
-            ptex.projection_blend = PROJECTION_BLEND
-        g.links.new(luv, ptex.inputs["Vector"])
-        pcolour = ptex.outputs["Color"]
+        pcolour = _swatch_sample(g, _img(pp), uvs, weights, -450, -200)
         sep = g.nodes.new("ShaderNodeSeparateColor")
         sep.location = (200, -200)
         g.links.new(pcolour, sep.inputs["Color"])
@@ -1678,7 +1685,7 @@ def layer_group(L, mask_path, name, projection_position_scale=DEFAULT_PROJECTION
 
 
 def _set_layer_colours(g, L):
-    """Set the four settings a skin can replace: remap row, saturation, contrast, palette weight."""
+    """Set a layer's remap row, saturation, contrast and palette weight, with any skin applied."""
     p = L["params"]
     satcon, weight = g.nodes["JWE3 Layer Colour"], g.nodes["JWE3 Layer Weight"]
     diffuse = g.nodes.get("JWE3 Layer Diffuse")
@@ -1985,13 +1992,17 @@ def build(layers, mask_dir, mask_prefix, mat_name="JWE3_Layered", bump_distance=
     has_projection = backend == "BOX" and any(
         bool(L.get("params", {}).get("pUVEnableProjection", [0])[0])
         for L in layers if L.get("used") and L.get("blend_texture") is not None)
-    projection_position = None
+    projection = None
     if has_projection:
         texcoord = nt.nodes.new("ShaderNodeTexCoord")
         texcoord.location = (-400, -180)
-        projection_position = _projection_position(
+        projection = nt.nodes.new("ShaderNodeGroup")
+        projection.node_tree = _shared(projection_group)
+        projection.location = (-20, -360)
+        nt.links.new(_projection_position(
             nt, texcoord.outputs["Object"], projection_position_scale,
-            projection_position_center, -380, -360)
+            projection_position_center, -380, -360), projection.inputs["Position"])
+        nt.links.new(texcoord.outputs["Normal"], projection.inputs["Normal"])
 
     # The blend-weight masks: stem from the .fgm's own `pLayered_BlendWeights` dependency when it
     # names one, else the sniffed folder prefix. The `_[NN]_C` tail is an ARRAY INDEX plus a channel
@@ -2016,7 +2027,7 @@ def build(layers, mask_dir, mask_prefix, mat_name="JWE3_Layered", bump_distance=
         if not os.path.isfile(mp):
             print(f"  L{L['layer_no']:02d} skipped: no mask {os.path.basename(mp)}")
             continue
-        if backend == "OSL" and material_scale is not None:
+        if material_scale is not None:
             L = dict(L, material_height_scale=material_scale)
         layer_entries.append((L, mp))
 
@@ -2039,7 +2050,8 @@ def build(layers, mask_dir, mask_prefix, mat_name="JWE3_Layered", bump_distance=
             nt.links.new(uv.outputs["UV"], gn.inputs["UV"])
             projected = bool(L.get("params", {}).get("pUVEnableProjection", [0])[0])
             if projected:
-                nt.links.new(projection_position, gn.inputs["ProjectionPosition"])
+                for output in projection.outputs:
+                    nt.links.new(output, gn.inputs["Projection" + output.name])
             if prev is None:
                 # the shader's initial accumulator values, %2192-%2199
                 gn.inputs["PrevAlbedo"].default_value = (0.5, 0.5, 0.5, 1.0)
@@ -2135,7 +2147,8 @@ def build(layers, mask_dir, mask_prefix, mat_name="JWE3_Layered", bump_distance=
             # the layer bump PERTURBS the base normal -- it does not replace it. Baryonyx carries
             # most of its scale detail in pBaseNormalTexture, so dropping this loses the animal.
             bn = nt.nodes.new("ShaderNodeBump")
-            bn.inputs["Distance"].default_value = bump_distance
+            # %2200-%2202 again: slopes are scaled by half the model's longest side.
+            bn.inputs["Distance"].default_value = bump_distance / (projection_position_scale or 1.0)
             nt.links.new(prev.outputs["Bump"], bn.inputs["Height"])
             # ONLY if the base group actually produced a normal. Its "Normal" output is left
             # unconnected when pBaseNormalTexture is missing, and an unlinked vector socket reads
@@ -2151,7 +2164,7 @@ def build(layers, mask_dir, mask_prefix, mat_name="JWE3_Layered", bump_distance=
     mat["jwe3_layer_backend"] = backend
     mat["jwe3_mask_prefix"] = mask_prefix
     # Materials are reused by name. A new stack has no baked maps and no earlier base diffuse.
-    for key in ("jwe3_live_normal", "jwe3_live_layer", "jwe3_base_diffuse"):
+    for key in ("jwe3_live_normal", "jwe3_live_layer", "jwe3_light", "jwe3_base_diffuse"):
         if key in mat:
             del mat[key]
     if base_diffuse_override:
@@ -2168,9 +2181,9 @@ BAKED_NORMAL = "JWE3 Baked Normal"
 def use_baked_normal(mat, path):
     """Take the material's normals from a baked OpenGL UV0 map instead of the live layer relief.
 
-    BOX projection cannot place a rotated projected layer the way the shader does. Against
-    Deinosuchus capture 24480 its relief scored no better than the base normal alone (4.15 degrees),
-    while the baked map scored 1.19. The layer nodes stay in place for colour and for going back.
+    The live relief follows the shader but is sampled per screen pixel without the game's mips, so
+    the map is closer: on juvenile Spinosaurus frame 16351 its median error was 1.9 degrees at 4K
+    and the live relief's 3.3. The layer nodes stay in place for colour and for going back.
     """
     clear_baked_normal(mat)
     nt = mat.node_tree
@@ -2192,6 +2205,22 @@ def use_baked_normal(mat, path):
     nt.links.new(normal.outputs["Normal"], bsdf.inputs["Normal"])
 
 
+def use_base_normal(mat):
+    """Leave out the layer relief and keep only the body's own normal map, as light mode does."""
+    clear_baked_normal(mat)
+    nt = mat.node_tree
+    normal = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED").inputs["Normal"]
+    if not normal.links:
+        return
+    live = normal.links[0]
+    mat["jwe3_live_normal"] = live.from_node.name + "|" + live.from_socket.identifier
+    base = nt.nodes[mat["jwe3_base_node"]]
+    if base.node_tree.get("jwe3_has_normal"):
+        nt.links.new(base.outputs["Normal"], normal)
+    else:
+        nt.links.remove(live)
+
+
 def clear_baked_normal(mat):
     """Go back to the live layer relief."""
     nt = mat.node_tree
@@ -2204,6 +2233,28 @@ def clear_baked_normal(mat):
         del mat["jwe3_live_normal"]
 
 
+def textures_used(mat):
+    """How many textures the material samples, counting only nodes that reach its output."""
+    used, seen = set(), set()
+
+    def visit(tree, node):
+        if (tree.name, node.name) in seen:
+            return
+        seen.add((tree.name, node.name))
+        if node.type == "TEX_IMAGE" and node.image:
+            used.add((node.image.name, node.interpolation, node.extension))
+        if node.type == "GROUP" and node.node_tree:
+            for inner in node.node_tree.nodes:
+                if inner.type == "GROUP_OUTPUT":
+                    visit(node.node_tree, inner)
+        for link in [link for socket in node.inputs for link in socket.links]:
+            visit(tree, link.from_node)
+    for node in mat.node_tree.nodes:
+        if node.type == "OUTPUT_MATERIAL":
+            visit(mat.node_tree, node)
+    return len(used)
+
+
 BAKED_LAYERS = "JWE3 Baked Layers"
 LAYER_OUTPUTS = ("Albedo", "Height", "Weight", "Rough")
 
@@ -2214,15 +2265,24 @@ def use_baked_layers(mat, colour_path, data_path):
     One node stands in for the live stack, ahead of the base overlay and the palette, so skins and
     palette edits still work. It becomes `jwe3_last_layer`, where the palette looks for its height.
     """
-    clear_baked_layers(mat)
     nt = mat.node_tree
+    images = _img(colour_path, noncolor=False), _img(data_path)
+    node = nt.nodes.get(BAKED_LAYERS)
+    if "jwe3_live_layer" in mat and node and node.node_tree and "Layer data" in node.node_tree.nodes:
+        # Keep the group: fur and fins hold copies of this node that share it.
+        for name, image in zip(("Layer colour", "Layer data"), images):
+            node.node_tree.nodes[name].image = image
+        mat.pop("jwe3_light", None)
+        return
+    clear_baked_layers(mat)
     live = nt.nodes[mat["jwe3_last_layer"]]
     g, _, gout = _new_group(f"{BAKED_LAYERS} {mat.name}", [], [
         (name, "NodeSocketColor" if name == "Albedo" else "NodeSocketFloat") for name in LAYER_OUTPUTS])
     uv = g.nodes.new("ShaderNodeUVMap")
     uv.uv_map = "UV0"
     colour, data = [g.nodes.new("ShaderNodeTexImage") for _ in range(2)]
-    colour.image, data.image = _img(colour_path, noncolor=False), _img(data_path)
+    colour.image, data.image = images
+    colour.name, data.name = "Layer colour", "Layer data"
     for tex in (colour, data):
         tex.extension = "REPEAT"
         g.links.new(uv.outputs["UV"], tex.inputs["Vector"])
@@ -2241,6 +2301,7 @@ def use_baked_layers(mat, colour_path, data_path):
 
 def clear_baked_layers(mat):
     """Go back to the live layer colours."""
+    mat.pop("jwe3_light", None)
     if "jwe3_live_layer" not in mat:
         return
     nt = mat.node_tree

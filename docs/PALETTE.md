@@ -95,6 +95,12 @@ c = saturate(c)
 Contrast arrives as a **byte scaled by 1/51**, so it is quantised to 0–5 in steps of ~0.0196,
 with 255 meaning "disabled, use the default". Worth remembering when a measured law looks steppy.
 
+**The game always sends 255 for both.** In the per-skin layer words of 48 skins (Herrerasaurus, Indoraptor,
+Spinosaurus Female and Juvenile captures) all 768 saturation and 768 contrast bytes were 255, although every
+variant FGM enables its own values. The layer FGM's `pDiffuseSaturation` and `pDiffuseContrast` are what the
+shader uses, so `u_baseColourSaturationN` and `u_baseColourContrastN` do nothing. Remap row and colour weight
+in the same words do match the FGM.
+
 ## 3. Key-colour mask (line ~3374)
 
 ```

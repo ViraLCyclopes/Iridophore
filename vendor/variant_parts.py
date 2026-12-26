@@ -310,7 +310,8 @@ def apply_derived_grade(mat, block, species_dir, tag, body_mat=None):
     return pg
 
 
-def apply_variant_all(species_dir, index, objects=None, lod=0, species=None, seed_override=None):
+def apply_variant_all(species_dir, index, objects=None, lod=0, species=None, seed_override=None,
+                      body_ready=None):
     """Grade every discovered part from its own variant FGM for cosmetic slot `index`.
 
     `seed_override` substitutes a seed for the FGM's own -- an int for every part, or {part: seed}
@@ -323,6 +324,8 @@ def apply_variant_all(species_dir, index, objects=None, lod=0, species=None, see
     A substituted material is NOT what the game renders. Both seeds are recorded, on the report and
     on the material (`jwe3_seed` is what was drawn, `jwe3_fgm_seed` what the file says), so a
     substituted preview can never be mistaken for a faithful one.
+
+    `body_ready(object, material)` is called for each graded body before the fur copies its layers.
 
     Returns a report dict; raises only on a genuinely broken setup, never on a part that simply has
     no material built yet -- that is reported so the caller can build it and retry.
@@ -397,6 +400,8 @@ def apply_variant_all(species_dir, index, objects=None, lod=0, species=None, see
                 mat["jwe3_fgm_seed"] = fgm_seed
                 mat["jwe3_seed_substituted"] = sub is not None
                 mat["jwe3_variant_index"] = index
+                if part == "" and body_ready:
+                    body_ready(obj, mat)
             except ValueError as e:
                 # the body needs blender_layer_nodes.build first; that is a caller problem, not a
                 # failure of this orchestration

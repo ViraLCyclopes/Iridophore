@@ -88,6 +88,7 @@ scope) are imported LAZILY, inside functions, never at module top level. That ke
 importable by plain `python` outside Blender for the headless sanity check at the bottom.
 """
 
+import glob
 import json
 import os
 import queue
@@ -275,6 +276,41 @@ def _resolve_object(name):
     return None, [o.name for o in (partial or meshes)][:10]
 
 
+def _model_bounds(obj, folder):
+    """(centre, radius) of the model `obj` was imported from, as the shader uses them, or None.
+
+    The .ms2 stores these bounds. The mesh's own are smaller: 0.1% on a juvenile Spinosaurus, which
+    moved its scales by ten texels so their relief no longer matched the game, and more with feathers.
+    So the mesh is only the fallback, for a model whose file is gone or has been edited.
+    """
+    corners = [tuple(v) for v in obj.bound_box]
+    low = [min(v[i] for v in corners) for i in range(3)]
+    high = [max(v[i] for v in corners) for i in range(3)]
+    size = max(b - a for a, b in zip(low, high))
+    if size <= 1.0e-8:
+        return None
+    centre, radius = tuple((a + b) * 0.5 for a, b in zip(low, high)), size * 0.5
+    try:
+        import layer_chain                          # puts cobra-tools on the path
+        from bake_layers import projection
+        from generated.formats.ms2 import Ms2File
+        for path in sorted(glob.glob(os.path.join(glob.escape(folder), "*.ms2"))):
+            file = Ms2File()
+            file.load(path)
+            for info in sorted(file.model_infos, key=lambda info: -len(info.name)):
+                if obj.name.lower().startswith(info.name.lower()):
+                    # They cover every part, so feathers make them larger than the body mesh. A mesh
+                    # that sticks out of them is not the one in the file.
+                    stored_centre, stored_radius = projection(info)
+                    if all(abs(corner[i] - stored_centre[i]) < 1.05 * stored_radius
+                           for corner in corners for i in range(3)):
+                        return tuple(map(float, stored_centre)), float(stored_radius)
+                    break
+    except Exception as e:
+        print("  model bounds: using the mesh, %s: %s" % (type(e).__name__, e))
+    return centre, radius
+
+
 def _build_on_object(object_name, mask_dir, mask_prefix, layers_json, base_diffuse=None,
                      skin_name=None):
     """Build the layer material and assign it to `object_name`. Returns the material, or None if
@@ -295,19 +331,13 @@ def _build_on_object(object_name, mask_dir, mask_prefix, layers_json, base_diffu
         return None
 
     kw = {}
-    # Shader 0300 uses `(objectPosition + offset) * scale` before projected pUVTile. The cluster
-    # values correspond to centring the model and normalising by its radius. Imported Blender
-    # vertices are already unpacked into local model units, so derive the equivalent transform
-    # from the local bounds. Half the longest extent is a stable radius proxy (Deinosuchus:
-    # 5.1118 versus the MS2 ModelInfo radius 5.13445).
-    bounds = [tuple(v) for v in obj.bound_box]
-    mins = tuple(min(v[i] for v in bounds) for i in range(3))
-    maxs = tuple(max(v[i] for v in bounds) for i in range(3))
-    extents = tuple(maxs[i] - mins[i] for i in range(3))
-    radius = max(extents) * 0.5
-    if radius > 1.0e-8:
+    # Shader 0300 uses `(objectPosition + offset) * scale` before projected pUVTile: centre the
+    # model on its own bounds, then divide by half its longest side.
+    bounds = _model_bounds(obj, mask_dir)
+    if bounds:
+        centre, radius = bounds
         kw["projection_position_scale"] = 1.0 / radius
-        kw["projection_position_center"] = tuple((mins[i] + maxs[i]) * 0.5 for i in range(3))
+        kw["projection_position_center"] = centre
     if base_diffuse:
         kw["base_diffuse_override"] = base_diffuse
     # Keep measured coordinates when rebuilding a capture preview or switching its skin.
@@ -396,6 +426,137 @@ def skin_arguments(mat, species_dir):
     return arguments
 
 
+def texture_limit_warning(mat):
+    """Say so when EEVEE will draw the material pink because it uses too many textures.
+
+    OpenGL, Blender's default on Windows, allows 32 textures in one material and EEVEE takes two.
+    A body with all its layers uses about 70. Cycles and Vulkan have no such limit.
+    """
+    import bpy
+    import gpu
+    from blender_layer_nodes import textures_used
+    if bpy.context.scene.render.engine == "CYCLES":
+        return ""
+    try:
+        if gpu.platform.backend_type_get() != "OPENGL":
+            return ""
+        limit = gpu.capabilities.max_textures_frag_get()
+    except SystemError:
+        return ""                    # Blender runs without a window
+    needed = textures_used(mat) + 2
+    if needed <= limit:
+        return ""
+    return ("EEVEE and Material Preview will show this material pink: it needs %d textures and OpenGL "
+            "allows %d. Tick Light (colours only) in the JWE3 panel, or switch the render engine to "
+            "Cycles and use the Rendered view, or set Preferences > System > Backend to Vulkan"
+            % (needed, limit))
+
+
+def _light_enabled():
+    if _here() not in sys.path:
+        sys.path.insert(0, _here())
+    import light_maps
+    return light_maps.enabled()
+
+
+def _apply_light(obj, mat):
+    """Show `obj` from light maps if light mode is on. Returns a note for the report.
+
+    A skin must still load when this fails, so the full layers stay and the note says why.
+    """
+    if not _light_enabled():
+        return ""
+    import bpy
+    import light_maps
+    window = bpy.context.window
+    if window:
+        window.cursor_set("WAIT")
+    try:
+        return light_maps.apply(obj, mat)
+    except Exception as e:
+        light_maps.clear(mat)
+        print("JWE3 light mode:", type(e).__name__, e)
+        return "Light mode failed, showing the full layers: %s" % e
+    finally:
+        if window:
+            window.cursor_set("DEFAULT")
+
+
+_light_target = None        # name of the object the timer below is for
+
+
+def _light_now():
+    """Timer: make the light maps once the editor's sliders have been still for a second."""
+    import bpy
+    obj = bpy.data.objects.get(_light_target or "")
+    if obj is not None and obj.active_material is not None:
+        note = _apply_light(obj, obj.active_material)
+        if note and bpy.context.scene:
+            bpy.context.scene.jwe3_last_report = note
+    return None
+
+
+def _light_after_grade(obj):
+    """Follow a change from the editor. Baking inside the command would outlast the editor's wait."""
+    global _light_target
+    if obj is None or not _light_enabled():
+        return
+    import bpy
+    import light_maps
+    if bpy.app.timers.is_registered(_light_now):
+        bpy.app.timers.unregister(_light_now)
+    try:
+        ready = light_maps.apply(obj, obj.active_material, bake=False) is not None
+    except Exception:
+        ready = False               # the timer reports it
+    if not ready:
+        _light_target = obj.name
+        bpy.app.timers.register(_light_now, first_interval=1.0)
+
+
+def set_light_mode(on):
+    """Turn light mode on or off for every loaded body, and the fur that copies it. Returns notes."""
+    import bpy
+    for folder in (_here(), _parent_dir()):
+        if folder not in sys.path:
+            sys.path.insert(0, folder)
+    import fgm_io
+    import light_maps
+    from preview_bridge import model_to_block
+    light_maps.set_enabled(on)
+    bodies = {}
+    for obj in bpy.data.objects:
+        mat = obj.active_material if obj.type == "MESH" else None
+        if light_maps.live_stack(mat) is not None:
+            known = bodies.get(mat.name)
+            if known is None or len(obj.data.polygons) > len(known.data.polygons):
+                bodies[mat.name] = obj
+    notes = []
+    for obj in bodies.values():
+        mat = obj.active_material
+        if on:
+            notes.append(_apply_light(obj, mat))
+        else:
+            light_maps.clear(mat)
+            notes.append(texture_limit_warning(mat))
+    # Fur and fins hold copies of one body's layers, so with several bodies nobody can tell whose.
+    import blender_parts
+    if len(bodies) == 1 and blender_parts.discover_parts().get("__derived__"):
+        mat = next(iter(bodies.values())).active_material
+        path = bpy.path.abspath(mat.get("jwe3_variant_path", ""))
+        if os.path.isfile(path):
+            species, sex = fgm_io.species_sex_from_filename(path)
+            block = model_to_block(fgm_io.load_fgm(path), species or "Preview", sex)
+            folder = _model_texture_dir(next(iter(bodies.values())).name) or os.path.dirname(path)
+            _done, failed = _remirror_derived(block, folder, mat)
+            notes += failed
+        else:
+            notes.append("import the skin again to update the fur")
+    elif len(bodies) > 1 and blender_parts.discover_parts().get("__derived__"):
+        notes.append("import the skins again to update the fur")
+    return [note for note in notes if note]
+
+
 def baked_skin_warning(obj, fgm_path):
     """Say so when `fgm_path` changes layer colours that the object's baked maps hold for another skin.
 
@@ -447,7 +608,8 @@ def _cmd_build(cmd):
                              % (cmd["object"], ", ".join(repr(c) for c in candidates[:5]))}
         return {"ok": False, "error": "no mesh objects in the scene -- import the JWE model "
                                       "(.ms2) with cobra-tools first"}
-    return {"ok": True}
+    # In light mode the grade that follows replaces the layers.
+    return {"ok": True, "warning": "" if _light_enabled() else texture_limit_warning(mat)}
 
 
 def _unsplice_grade(mat, node_name):
@@ -547,6 +709,8 @@ def _cmd_grade(cmd):
                              % target}
     if not _grade_current(cmd["block"]):
         return {"ok": False, "error": "build first"}
+    if target:
+        _light_after_grade(obj)
     return {"ok": True}
 
 
@@ -885,7 +1049,7 @@ def _import_part_variant(fgm_path, model, part, slot_index):
     return True, msg
 
 
-def _remirror_derived(block, species_dir):
+def _remirror_derived(block, species_dir, body_mat=None):
     """Re-grade fur_shell/fur_fin after the body's layer stack was rebuilt. Returns (done, failed).
 
     WHY THIS IS NOT OPTIONAL. `fur_shell` and `fur_fin` do not own a layer stack: `mirror_layer_chain`
@@ -912,7 +1076,8 @@ def _remirror_derived(block, species_dir):
         mat = obj.data.materials[0]
         tag = blender_parts.mesh_part_name(obj) or "derived"
         try:
-            variant_parts.apply_derived_grade(mat, block, species_dir, tag, body_mat=_current_mat)
+            variant_parts.apply_derived_grade(mat, block, species_dir, tag,
+                                              body_mat=body_mat or _current_mat)
             done.append(tag)
         except ValueError as e:
             # Never fatal: the body import itself succeeded, and a derived part with no material
@@ -974,13 +1139,14 @@ def import_variant(fgm_path, object_name=None):
     model_species = preview_assets.species_from_object_name(object_name) or fgm_species
     model_sex = preview_assets.sex_from_object_name(object_name) or fgm_sex
     try:
-        mask_dir, mask_prefix, layers_json = preview_assets.assets_for(
+        assets = preview_assets.resolve_assets(
             model_species, model_sex, fgm_path=fgm_path, fgm_species=fgm_species,
             model_dir=_model_texture_dir(object_name))
     except preview_assets.AssetError as e:
         return False, str(e)
 
-    if _build_on_object(object_name, mask_dir, mask_prefix, layers_json) is None:
+    mask_dir = assets["mask_dir"]
+    if _build_on_object(object_name, mask_dir, assets["mask_prefix"], assets["layers_json"]) is None:
         return False, "object %r not found" % object_name
     block = model_to_block(model, model_species or "Preview", model_sex)
     _grade_current(block)
@@ -1001,6 +1167,9 @@ def import_variant(fgm_path, object_name=None):
             stem, model.seed, model.complexity,
             _gradient_suffix(block))
 
+    target, _candidates = _resolve_object(object_name)
+    light = _apply_light(target, _current_mat)
+
     # Rebuilding the body above orphaned the mirrored layer chains in fur_shell/fur_fin. Put them
     # back before returning -- see _remirror_derived. Textures come from the same folder the masks
     # did, which is the mesh's own import folder, so this needs nothing the caller has to supply.
@@ -1018,8 +1187,7 @@ def import_variant(fgm_path, object_name=None):
         derived = "  [re-mirrored %s]" % ", ".join(remirrored)
     if remirror_failed:
         derived += "  [derived parts NOT regraded: %s]" % "; ".join(remirror_failed)
-    target, _candidates = _resolve_object(object_name)
-    warning = baked_skin_warning(target, fgm_path)
+    warning = "; ".join(filter(None, (assets["layers_note"], baked_skin_warning(target, fgm_path), light)))
     return True, "%s seed %d/%d -> %s (%s textures) -- gradient %s%s%s%s" % (
         os.path.basename(fgm_path), model.seed, model.complexity, object_name,
         model_species, exact, cross, derived, "  [%s]" % warning if warning else "")
@@ -1399,6 +1567,30 @@ def _register_ui():
     bpy.utils.register_class(JWE3VariantPrefs)
     _ui_classes.append(JWE3VariantPrefs)
 
+    LIGHT_TIP = ("For viewing and swapping skins on any PC. Bakes a small layer map the first time, then "
+                 "reuses it. Works in Material Preview. Leaves out the fine scale bumps")
+
+    class JWE3_OT_toggle_light(bpy.types.Operator):
+        bl_idname = "jwe3.toggle_light"
+        bl_label = "Light (colours only)"
+        bl_description = LIGHT_TIP
+        bl_options = {"REGISTER", "UNDO"}
+
+        def execute(self, context):
+            on = not _light_enabled()
+            try:
+                notes = set_light_mode(on)
+            except Exception as e:
+                self.report({"ERROR"}, "%s: %s" % (type(e).__name__, e))
+                return {"CANCELLED"}
+            message = ". ".join(["Light mode on" if on else "Light mode off, using the full layers"] + notes)
+            context.scene.jwe3_last_report = message
+            self.report({"WARNING"} if "failed" in message or "pink" in message else {"INFO"}, message)
+            return {"FINISHED"}
+
+    bpy.utils.register_class(JWE3_OT_toggle_light)
+    _ui_classes.append(JWE3_OT_toggle_light)
+
     class JWE3_OT_import_variant(bpy.types.Operator):
         """Load a JWE3 variant .fgm and build its material onto the imported dinosaur mesh"""
         bl_idname = "jwe3.import_variant"
@@ -1407,18 +1599,27 @@ def _register_ui():
 
         filepath: bpy.props.StringProperty(subtype="FILE_PATH")
         filter_glob: bpy.props.StringProperty(default="*.fgm", options={"HIDDEN"})
+        light: bpy.props.BoolProperty(name="Light (colours only)", options={"SKIP_SAVE"},
+                                      description=LIGHT_TIP)
 
         def invoke(self, context, event):
+            self.light = _light_enabled()
             context.window_manager.fileselect_add(self)
             return {"RUNNING_MODAL"}
 
         def execute(self, context):
             try:
+                if self.properties.is_property_set("light") and self.light != _light_enabled():
+                    import light_maps
+                    light_maps.set_enabled(self.light)
                 ok, msg = import_variant(self.filepath)
+                pink = texture_limit_warning(_current_mat) if ok and _current_mat else ""
             except Exception as e:
                 self.report({"ERROR"}, "%s: %s" % (type(e).__name__, e))
                 return {"CANCELLED"}
             self.report({"INFO"} if ok else {"ERROR"}, msg)
+            if pink:
+                self.report({"WARNING"}, pink)
             return {"FINISHED"} if ok else {"CANCELLED"}
 
     bpy.utils.register_class(JWE3_OT_import_variant)
@@ -1550,10 +1751,12 @@ def _register_ui():
                     self.report({"ERROR"}, "Seed override must be a whole number, got %r" % raw)
                     return {"CANCELLED"}
                 seed = int(raw)
+            light = []
             try:
                 import variant_parts
-                rep = variant_parts.apply_variant_all(d, int(sc.jwe3_variant_index),
-                                                      seed_override=seed)
+                rep = variant_parts.apply_variant_all(
+                    d, int(sc.jwe3_variant_index), seed_override=seed,
+                    body_ready=lambda obj, mat: light.append(_apply_light(obj, mat)))
             except Exception as e:
                 sc.jwe3_last_report = "%s: %s" % (type(e).__name__, e)
                 self.report({"ERROR"}, sc.jwe3_last_report)
@@ -1566,7 +1769,7 @@ def _register_ui():
             # judgement made against it is wrong. Say so loudly rather than reporting success.
             warnings = [baked_skin_warning(o, o.active_material["jwe3_variant_path"])
                         for o in bpy.data.objects if "jwe3_baked_skin" in o and o.active_material
-                        and "jwe3_variant_path" in o.active_material]
+                        and "jwe3_variant_path" in o.active_material] + light
             if any(warnings):
                 sc.jwe3_last_report += ". " + ". ".join(filter(None, warnings))
             if skipped:
@@ -1729,6 +1932,8 @@ def _register_ui():
             ok, message = use_baked_normal(obj.name, self.filepath, obj.active_material["jwe3_mask_prefix"])
             if ok and "jwe3_baked_skin" in obj:
                 del obj["jwe3_baked_skin"]       # a file does not say which skin it was baked for
+            if ok:                               # a normal map alone leaves the colours to light mode
+                message = ". ".join(filter(None, (message, _apply_light(obj, obj.active_material))))
             context.scene.jwe3_last_report = message
             self.report({'INFO'} if ok else {'ERROR'}, message)
             return {'FINISHED'} if ok else {'CANCELLED'}
@@ -1744,8 +1949,11 @@ def _register_ui():
             return context.active_object is not None and "jwe3_baked_normal" in context.active_object
 
         def execute(self, context):
-            clear_baked_normal(context.active_object.name)
-            context.scene.jwe3_last_report = "%s uses the live layers" % context.active_object.name
+            obj = context.active_object
+            clear_baked_normal(obj.name)
+            _apply_light(obj, obj.active_material)
+            context.scene.jwe3_last_report = "%s uses the %s" % (
+                obj.name, "light maps" if _light_enabled() else "live layers")
             return {'FINISHED'}
 
     for cls in (JWE3_OT_use_baked_normal, JWE3_OT_clear_baked_normal):
@@ -1767,6 +1975,8 @@ def _register_ui():
             row.prop(sc, "jwe3_variant_index")
             row.prop(sc, "jwe3_seed_override")
             col.separator()
+            col.operator("jwe3.toggle_light", emboss=False,
+                         icon="CHECKBOX_HLT" if _light_enabled() else "CHECKBOX_DEHLT")
             col.operator("jwe3.apply_variant_all", icon="MATERIAL")
             col.operator("jwe3.bake_layers", icon="IMAGE_DATA")
             row = col.row(align=True)
@@ -1850,8 +2060,9 @@ def unregister():
 
     import bpy
     _unregister_ui()
-    if bpy.app.timers.is_registered(_drain_queue):
-        bpy.app.timers.unregister(_drain_queue)
+    for timer in (_drain_queue, _light_now):
+        if bpy.app.timers.is_registered(timer):
+            bpy.app.timers.unregister(timer)
 
     try:
         if _on_load_post in bpy.app.handlers.load_post:

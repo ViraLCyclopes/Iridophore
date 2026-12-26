@@ -284,8 +284,9 @@ class EditorController:
             # AFTER the push, which writes its own status: a skin that was withheld must stay
             # on screen, not be replaced by "preview updated".
             self.window.statusBar().showMessage(
-                "material built on %r%s%s" % (
-                    object_name, skin, ("   " + skin_problem) if skin_problem else ""))
+                "material built on %r%s%s" % (object_name, skin, "".join(
+                    "   " + note for note in (
+                        skin_problem, res["layers_note"], getattr(self.bridge, "last_warning", "")) if note)))
         else:
             error = getattr(self.bridge, "last_error", None)
             self.window.statusBar().showMessage(
@@ -360,7 +361,8 @@ class EditorController:
         try:
             res = resolve_assets(species, sex, fgm_path=w.current_path, fgm_species=fgm_species,
                                  allow_generate=False)
-            masks = "%s  [%s]" % (res["mask_prefix"], res["mask_source"])
+            masks = "%s  [%s]%s" % (res["mask_prefix"], res["mask_source"],
+                                    "  - " + res["layers_note"] if res["layers_note"] else "")
             masks_ok = True
         except AssetError as e:
             masks = str(e).split("\n")[0]

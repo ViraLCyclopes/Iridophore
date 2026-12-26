@@ -131,6 +131,7 @@ class PreviewBridge:
     def __init__(self, host=HOST, port=PORT, timeout=10.0):
         self.host, self.port, self.timeout = host, port, timeout
         self._object = None          # the imported mesh object name, remembered for re-grades
+        self.last_warning = ""       # what Blender said about the last build that worked
         self.last_error = None       # why the last request failed: "no listener" or the reply's error
 
     # -- framing ----------------------------------------------------------
@@ -182,6 +183,7 @@ class PreviewBridge:
             msg["skin_name"] = skin_name
         r = self._request(msg)
         ok = bool(r and r.get("ok"))
+        self.last_warning = (r or {}).get("warning", "")
         # Remembered only on SUCCESS: a failed build leaves the previous material where it was, and
         # later pushes must keep targeting that one, not the object that failed.
         if ok:

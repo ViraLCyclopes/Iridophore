@@ -113,7 +113,7 @@ class ColourSampleTests(unittest.TestCase):
 
 
 class SkinLayerTests(unittest.TestCase):
-    """A skin can replace four colour settings of each layer (shader 0300 %2004-%2151)."""
+    """A skin can replace two colour settings of each layer. The game ignores the other two it holds."""
 
     def test_enabled_settings_replace_the_layer_values(self):
         layers = [layer(1), layer(13)]
@@ -123,9 +123,15 @@ class SkinLayerTests(unittest.TestCase):
                 "u_enableGlobalColourWeight13": [1.], "u_globalColourWeight13": [0.]}
         first, last = apply_skin(layers, skin)
         self.assertEqual(first["params"], layers[0]["params"])
-        self.assertEqual(last["params"], {"pRemapLutIndex": [-1.], "pDiffuseSaturation": [.25],
-                                          "pDiffuseContrast": [.75], "pGlobalColouringWeight": [0.],
-                                          "pUVTile": [9., 4.]})
+        self.assertEqual(last["params"], {**layers[1]["params"], "pRemapLutIndex": [-1.],
+                                          "pGlobalColouringWeight": [0.]})
+
+    def test_saturation_and_contrast_never_reach_the_layers(self):
+        """The game uploads 0xff, "use the layer's own", for both in all 48 captured skins."""
+        skin = {"u_enableBaseColourSaturation1": [1.], "u_baseColourSaturation1": [.25],
+                "u_enableBaseColourContrast1": [1.], "u_baseColourContrast1": [.75]}
+        self.assertEqual(apply_skin([layer(1)], skin), [layer(1)])
+        self.assertEqual(changed_layers([layer(1)], {}, skin), [])
 
     def test_disabled_settings_are_ignored(self):
         skin = {"u_enableRemapIndex1": [0.], "u_remapIndex1": [7.], "u_baseColourContrast1": [0.]}
@@ -144,8 +150,8 @@ class SkinLayerTests(unittest.TestCase):
     def test_changed_layers_compares_two_skins(self):
         layers = [layer(1), layer(2)]
         plain = {}
-        other = {"u_enableBaseColourContrast2": [1.], "u_baseColourContrast2": [.9]}
-        same = {"u_enableBaseColourContrast2": [1.], "u_baseColourContrast2": [.5]}
+        other = {"u_enableGlobalColourWeight2": [1.], "u_globalColourWeight2": [.9]}
+        same = {"u_enableGlobalColourWeight2": [1.], "u_globalColourWeight2": [1.]}
         self.assertEqual(changed_layers(layers, plain, other), [2])
         self.assertEqual(changed_layers(layers, plain, same), [])
 

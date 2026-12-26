@@ -44,6 +44,7 @@ Editing and saving work with or without Blender. The preview is optional.
 Pick a variant `.fgm` and it builds the material onto your imported dinosaur and grades it, in one
 step. No editor, no socket. It finds the right mesh itself (or uses your selection if that object
 belongs to the same species), and switching variants replaces the previous one cleanly.
+On a weaker PC, or if the model turns pink, tick **Light (colours only)** in the import window.
 
 **B. Tune a variant with live sliders** — the standalone `variant_editor.py` app, below.
 
@@ -310,9 +311,7 @@ confirmed, inferred, or unresolved; unresolved values are preserved during save.
 Height scale, height offset, height-blend A/B, UV tile/offset/rotation, remap row,
 diffuse saturation/contrast, and global colouring weight are mapped. Shader IR confirms
 that projection `0` uses mesh UVs while `1` enters a three-axis position/normal projection
-path. The Blender preview still omits that path until its engine-to-Blender coordinate-space
-conversion is reproduced exactly; the editor exposes and preserves the real flag without
-pretending the viewport already matches it.
+path. The Blender preview follows both.
 
 ## What to extract for a species
 
@@ -378,6 +377,7 @@ Each import stamps the material so you can tell what you're looking at:
 | `fgm_io.py` | loose `.fgm` load/save via cobra-tools `FgmHeader` |
 | `preview_bridge.py` | socket client + model → palette-block conversion |
 | `blender_listener.py` | **the Blender add-on** — install this one in Blender (socket server + the File ▸ Import entry) |
+| `light_maps.py` | light mode: bakes and reuses the small layer map that shows skins without the full layers |
 | `preview_assets.py` | where a species' masks/LayerJSON live; shared by the app and the add-on (imports neither PyQt5 nor bpy) |
 | `palette_preview.py` | predicts a variant's colours in pure Python — drives the live Palette strip, no Blender |
 | `coeff_store.py` | the layered seed table (bundled + your own captures); `--status` / `--merge` / `--export` |

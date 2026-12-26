@@ -90,6 +90,19 @@ A pristine extraction often does *not* have one, and without it parts cannot be 
 means you are looking at a raw base texture and every colour judgement you make is wrong. The
 operator raises a WARNING rather than reporting success when anything is skipped; believe it.
 
+### Light mode: just the colours
+
+For looking at skins and swapping between them, tick **Light (colours only)**. It is on the right of the *File ▸ Import ▸
+JWE3 Variant (.fgm)* window and in the **JWE3** panel, and it stays as you set it.
+
+- It works in Material Preview with Blender's default OpenGL backend. You do not need Cycles, Vulkan or a strong GPU.
+- The first skin of a body takes a few seconds, longer on a slow PC, while a small layer map is baked. Other skins reuse it.
+  A skin that changes the layers gets its own map the first time.
+- The palette, sliders and patterns stay live. Fur and fins follow the body. Feathers are imported on their own as before.
+- The fine scale bumps are left out. Untick it, or use **Bake Layer Maps**, to see those.
+
+The maps are kept in `%LOCALAPPDATA%\JWE3VariantTools\light_maps`. You can delete that folder at any time.
+
 ### The single-variant shortcut
 
 **File ▸ Import ▸ JWE3 Variant (.fgm)** builds and grades in one step, picking the mesh itself (or

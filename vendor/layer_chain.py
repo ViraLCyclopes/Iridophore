@@ -48,10 +48,17 @@ def find_layers_file(folder, sex=None):
     if not hits:
         return None
     if sex:
-        for h in hits:
-            if sex.lower() in os.path.basename(h).lower():
-                return h
+        for wanted in (sex.lower(), None):          # then a file that names no sex
+            for h in hits:
+                if named_sex(h) == wanted:
+                    return h
     return hits[0]
+
+
+def named_sex(path):
+    """"female", "male" or "juvenile" from a file name, or None. "male" is also inside "female"."""
+    low = os.path.basename(path).lower()
+    return next((sex for sex in ("female", "male", "juvenile") if sex in low), None)
 
 
 def _fgm_index(folder):

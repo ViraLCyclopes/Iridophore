@@ -120,14 +120,28 @@ def layerjson_dirs():
     return out
 
 
+def vendor_path():
+    """Make the vendored modules importable."""
+    import sys
+    if PARENT not in sys.path:
+        sys.path.insert(0, PARENT)
+
+
 def layers_json_for(species, sex=None):
     """The LayerJSON for a species, matched on the metadata INSIDE the files.
 
     Filenames are not significant -- name them whatever you like. Matching is exact and
     case-insensitive on `species` or any entry in `aliases`; a requested `sex` is preferred but a
-    file for another sex is accepted rather than returning nothing, because layer and swatch
-    assignment is normally shared across sexes and a Female stack still protects the mouth.
+    file for another sex is accepted rather than returning nothing, because a Female stack still
+    protects the mouth. It is not right for the other sexes: 3 of the juvenile Spinosaurus' 16
+    swatches differ from the adult's. `resolve_assets` makes the right file or says what is wrong.
     """
+    entry = _layers_entry(species, sex)
+    return entry[2] if entry else None
+
+
+def _layers_entry(species, sex=None):
+    """The `_layerjson_index` entry `layers_json_for` answers with, or None."""
     if not species:
         return None
     want = species.strip().lower()
@@ -143,8 +157,19 @@ def layers_json_for(species, sex=None):
     if sex:
         for entry in hits:
             if entry[1] == sex.strip().lower():
-                return entry[2]
-    return hits[0][2]
+                return entry
+    return hits[0]
+
+
+def _layers_folder(folders, sex):
+    """The first folder holding a layer definition for this sex, or for no sex in particular."""
+    vendor_path()
+    import layer_chain
+    for folder in folders:
+        found = layer_chain.find_layers_file(folder, sex) if folder and os.path.isdir(folder) else None
+        if found and layer_chain.named_sex(found) in (None, sex.lower()):
+            return folder
+    return None
 
 
 MASK_MARKER = ".playered_blendweights_["
@@ -282,9 +307,7 @@ def generate_layers_json(species, sex="Female", folder=None):
     (Carnotaurus' species OVL carries no layer definition at all), which is why the folder is tried
     first whenever one is known.
     """
-    import sys
-    if PARENT not in sys.path:
-        sys.path.insert(0, PARENT)
+    vendor_path()
     import export_layers
 
     errors = []
@@ -310,7 +333,8 @@ def resolve_assets(model_species, model_sex=None, fgm_path=None, fgm_species=Non
                    allow_generate=True, model_dir=None):
     """Everything a preview build will use, and WHERE each piece came from.
 
-    Returns {"mask_dir", "mask_prefix", "mask_source", "layers_json", "layers_source", "notes"}.
+    Returns {"mask_dir", "mask_prefix", "mask_source", "layers_json", "layers_source",
+    "layers_note", "notes"}. `layers_note` is "" unless another sex's layers had to stand in.
     Raises AssetError naming the missing piece rather than returning a bare None.
 
     Mask folder, in order of preference:
@@ -362,8 +386,20 @@ def resolve_assets(model_species, model_sex=None, fgm_path=None, fgm_species=Non
             "its *%sNN]_R.png masks and its FGMs all in one folder) and import the .fgm from there."
             % (model_species, where, (" (" + "; ".join(notes) + ")") if notes else "", MASK_MARKER))
 
-    layers_json = layers_json_for(model_species, model_sex)
-    layers_source = "LayerJSON library"
+    entry = _layers_entry(model_species, model_sex)
+    layers_json = entry[2] if entry else None
+    layers_source, layers_note = "LayerJSON library", ""
+    if entry and model_sex and entry[1] and entry[1] != model_sex.lower():
+        src = _layers_folder((model_dir, mask_dir), model_sex)
+        if src and allow_generate:
+            layers_json = generate_layers_json(model_species, model_sex, folder=src)
+            layers_source = "generated from %s" % src
+        elif src:
+            layers_note = "%s layers will be made from the model's folder on Build" % model_sex
+        else:
+            layers_note = ("%s layers on a %s: some scales and colours will be wrong. Extract its "
+                           "*.dinosaurmateriallayers file next to the model and import again"
+                           % (entry[1].capitalize(), model_sex))
     if layers_json is None and allow_generate:
         # Prefer the folder the assets actually came from -- the model's own folder if we know it,
         # otherwise the .fgm's. Both normally hold the .dinosaurmateriallayers file.
@@ -374,7 +410,8 @@ def resolve_assets(model_species, model_sex=None, fgm_path=None, fgm_species=Non
         raise AssetError("no LayerJSON for %s -- run:  python export_layers.py %s"
                          % (model_species, model_species))
     return {"mask_dir": mask_dir, "mask_prefix": mask_prefix, "mask_source": source,
-            "layers_json": layers_json, "layers_source": layers_source, "notes": notes}
+            "layers_json": layers_json, "layers_source": layers_source,
+            "layers_note": layers_note, "notes": notes}
 
 
 def assets_for(model_species, model_sex=None, fgm_path=None, fgm_species=None, allow_generate=True,
