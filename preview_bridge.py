@@ -23,6 +23,7 @@ import os
 import socket
 import struct
 import sys
+import threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PARENT = os.path.join(HERE, "vendor")                # vendored research modules, inside the package
@@ -37,7 +38,8 @@ import material_block as mb          # noqa: E402  (hue_matrix_from_rotation)
 from variant_model import VariantModel  # noqa: E402
 
 HOST = "127.0.0.1"
-PORT = 8990                          # must match blender_listener.py
+# Blender's own port, passed on by its Edit with Sliders button. 8990 is the first Blender opened.
+PORT = int(os.environ.get("JWE3_BRIDGE_PORT") or 8990)
 FLAT_GRAD = dict(gradOffset=[255, 255, 255], gradAmplitude=[0, 0, 0],
                  gradFreq=[0, 0, 0], gradPhase=[0, 0, 0])
 
@@ -133,6 +135,7 @@ class PreviewBridge:
         self._object = None          # the imported mesh object name, remembered for re-grades
         self.last_warning = ""       # what Blender said about the last build that worked
         self.last_error = None       # why the last request failed: "no listener" or the reply's error
+        self.busy = False            # Blender took the last request but did not answer in time
 
     # -- framing ----------------------------------------------------------
     def _request(self, obj):
@@ -140,13 +143,16 @@ class PreviewBridge:
         listener is unreachable / the exchange fails. None (not a synthesized error dict) is what
         lets `connect` tell 'no listener' apart from 'listener replied ok:false'."""
         body = json.dumps(obj).encode("utf-8")
+        self.busy = False
+        s = None
         try:
             with socket.create_connection((self.host, self.port), timeout=self.timeout) as s:
                 s.sendall(struct.pack(">I", len(body)) + body)
                 hdr = self._recv_exact(s, 4)
                 (n,) = struct.unpack(">I", hdr)
                 reply = json.loads(self._recv_exact(s, n).decode("utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as e:
+            self.busy = s is not None and isinstance(e, TimeoutError)
             self.last_error = "no listener"
             return None
         self.last_error = None if (reply or {}).get("ok") else (reply or {}).get("error", "rejected")
@@ -189,6 +195,10 @@ class PreviewBridge:
         if ok:
             self._object = object_name
         return ok
+
+    def adopt(self, object_name):
+        """Send the sliders to a mesh that already has a skin, without building one first."""
+        self._object = object_name
 
     def push(self, model, object_name=None):
         """Re-grade the current material from the model.
@@ -277,6 +287,36 @@ class PreviewBridge:
     def gradient_status(seed, complexity):
         """The full `coeff_store.lookup` result: status, source complexity and uncertainty."""
         return ep.lookup(int(seed), int(complexity))
+
+
+class BlenderWatch(threading.Thread):
+    """Asks Blender once a second whether it is there and what it imported last.
+
+    In a thread of its own: Windows takes two seconds to refuse a connection when Blender is not
+    open, and a Blender that is busy answers late. Neither may freeze the window.
+    """
+
+    #: None = not known yet, False = no Blender, else the `last_import` dict
+    state = None
+
+    def __init__(self, bridge, interval=1.0):
+        super().__init__(daemon=True)
+        self.bridge = bridge                     # the one the window uses, handed over on connect
+        self.interval = interval
+        self._stopped = threading.Event()
+        self._probe = PreviewBridge(bridge.host, bridge.port, timeout=3.0)
+
+    def run(self):
+        while not self._stopped.is_set():
+            state = self._probe.last_import()
+            if state is not None:
+                self.state = state
+            elif not self._probe.busy:
+                self.state = False
+            self._stopped.wait(self.interval)
+
+    def stop(self):
+        self._stopped.set()
 
 
 def selftest():

@@ -51,7 +51,7 @@ except Exception as _import_err:
 import skin_layers                              # noqa: E402
 import theme                                    # noqa: E402
 from editor_ui import VariantEditorWindow       # noqa: E402
-from preview_bridge import PreviewBridge        # noqa: E402
+from preview_bridge import BlenderWatch, PreviewBridge  # noqa: E402
 from variant_model import VariantModel          # noqa: E402
 
 # Asset resolution is shared with the Blender add-on's importer, so it lives in a module that
@@ -71,7 +71,9 @@ class EditorController:
 
     def __init__(self, window, bridge=None):
         self.window = window
-        self.bridge = bridge
+        if bridge is not None:
+            window.bridge = bridge
+        self.load_selected = False    # take the skin on the model as soon as Blender answers
         self.template_path = None     # set by "New from template" until the first Save As
         self.variantset = None        # cosmetic skin adopted by opening a *_variantset_*.fgm
         self.built = None             # what the last successful Build used (see refresh_preview_info)
@@ -82,6 +84,7 @@ class EditorController:
         window.act_save_as.triggered.connect(self.on_save_as)
         window.build_button.clicked.connect(self.on_build)
         window.blenderImport.connect(self.on_blender_import)
+        window.blenderConnected.connect(self.on_blender_connected)
         window.from_selected_button.clicked.connect(self.on_from_selected)
         window.texture_open_button.clicked.connect(self.on_open_texture)
         window.texture_save_button.clicked.connect(self.on_save_texture)
@@ -256,8 +259,11 @@ class EditorController:
         # produces names such as ``deinosuchus_female_L0: ``).  Preserve the exact name sent by
         # Blender; stripping it makes an otherwise valid object impossible to target.
         object_name = self.window.object_name_edit.text()
+        if not object_name.strip() and hasattr(self.bridge, "selected"):
+            object_name = (self.bridge.selected() or {}).get("object") or ""
+            self.window.object_name_edit.setText(object_name)
         if not object_name.strip():
-            self.window.statusBar().showMessage("enter the name of the imported mesh object first")
+            self.window.statusBar().showMessage("no dinosaur found in Blender - import its .ms2 there first")
             return False
         # Textures follow the MODEL, not the .fgm: previewing a Spinosaurus variant on a Baryonyx
         # must use Baryonyx masks. The object's own species wins over the dropdown when we
@@ -266,7 +272,7 @@ class EditorController:
         fgm_species = fgm_io.species_sex_from_filename(self.window.current_path or "")[0]
         try:
             res = resolve_assets(species, sex, fgm_path=self.window.current_path,
-                                 fgm_species=fgm_species)
+                                 fgm_species=fgm_species, mesh=object_name)
         except AssetError as e:
             self.window.statusBar().showMessage(str(e).split("\n")[0])
             self.refresh_preview_info()
@@ -455,18 +461,37 @@ class EditorController:
             "Blender material rebuild failed")
         return ok
 
+    def on_blender_connected(self):
+        if self.load_selected and not self.window.current_path:
+            self.on_from_selected()
+        self.load_selected = False
+
+    @property
+    def bridge(self):
+        """The window's: it connects and disconnects as Blender comes and goes."""
+        return self.window.bridge
+
+    def _adopt(self, object_name):
+        """Point the sliders at a mesh that already has its skin in Blender."""
+        self.window.adopt_object(object_name)
+        self.built = {"object": object_name}
+        self.refresh_preview_info()
+
     def do_blender_import(self, path, object_name=""):
         """Blender's File > Import loaded `path`; mirror it into this window.
 
         Loads the same values the importer applied, and adopts the object it targeted so a later
         Build here hits the same mesh. Does NOT re-build the material -- Blender already did.
         """
-        if object_name:
-            self.window.object_name_edit.setText(object_name)
         model = self.do_open(path)
+        if model is None:                    # the user kept their unsaved work
+            return None
+        if object_name:
+            self._adopt(object_name)
+        self.window._push_timer.stop()       # Blender shows these values already
         self.window.statusBar().showMessage(
-            "followed Blender import: %s%s" % (os.path.basename(path),
-                                               " on %s" % object_name if object_name else ""))
+            "%s%s, from Blender. The sliders change it there" % (
+                os.path.basename(path), " on %s" % object_name if object_name else ""))
         return model
 
     def on_blender_import(self, path, object_name):
@@ -534,14 +559,18 @@ class EditorController:
           * it does not (built by hand, or never graded) -> still adopt the object name, so a
             later Build targets the right mesh. Say so rather than failing.
         """
-        info = self.bridge.selected()
+        info = self.bridge.selected() if self.bridge is not None else None
         if not info:
             QtWidgets.QMessageBox.information(
                 self.window, "Variant Editor",
-                "Nothing selected in Blender. Click the model in the viewport and try again.")
+                "Blender is not connected. Open it with the JWE3 Variant Tools add-on enabled."
+                if self.bridge is None else
+                "No dinosaur found in Blender. Import its .ms2 there, or click the model, and try again.")
             return None
         obj = info.get("object") or ""
-        if obj:
+        if obj and (info.get("live") or info.get("variant_path")):
+            self._adopt(obj)
+        elif obj:
             self.window.object_name_edit.setText(obj)
         path = info.get("variant_path")
         if not path or not os.path.isfile(path):
@@ -578,8 +607,10 @@ class EditorController:
         if not species:
             return
         i = self.window.species_combo.findText(species)   # default flags = MatchExactly
-        if i >= 0:
-            self.window.species_combo.setCurrentIndex(i)
+        if i < 0:                                         # one the LayerJSON library does not know
+            self.window.species_combo.addItem(species)
+            i = self.window.species_combo.count() - 1
+        self.window.species_combo.setCurrentIndex(i)
 
     # -- dialog wrappers ---------------------------------------------------
     def _start_dir(self):
@@ -651,33 +682,27 @@ def main(argv=None):
         )
         return 1
 
-    bridge = PreviewBridge()
-    connected = bridge.connect()
-    # Not connected -> the window gets bridge=None so it never tries to push; editing and saving
-    # still work fully. Preview > Reconnect re-arms it once the add-on is enabled.
-    window = VariantEditorWindow(bridge=bridge if connected else None)
-    controller = EditorController(window, bridge if connected else None)
-    window.set_blender_connected(connected)
-    window.statusBar().showMessage(
-        "Blender preview connected" if connected else
-        "Blender not found on 127.0.0.1:8990 - enable the listener add-on, then Preview > Reconnect")
-
-    def reconnect():
-        ok = bridge.connect()
-        window.bridge = bridge if ok else None
-        controller.bridge = bridge if ok else None
-        window.set_blender_connected(ok)
-        window.statusBar().showMessage("Blender connected" if ok else "still no listener on 127.0.0.1:8990")
-
-    menu = window.menuBar().addMenu("&Preview")
-    menu.addAction("&Reconnect to Blender").triggered.connect(reconnect)
-
-    args = [a for a in argv[1:] if not a.startswith("-")]
-    if args and os.path.isfile(args[0]):
-        controller.do_open(args[0])
-
+    window, _controller = start(argv[1:])
     window.show()
     return app.exec_()
+
+
+def start(args=()):
+    """(window, controller), following Blender from now on. Needs a QApplication.
+
+    The window starts without a bridge and never waits for Blender: editing and saving work without
+    it, and it connects by itself when there is one. `--from-blender` (the add-on's Edit with
+    Sliders button) loads the skin on the model even if it was imported in an earlier session.
+    """
+    window = VariantEditorWindow(bridge=None)
+    controller = EditorController(window, None)
+    window.set_blender_connected(False)
+    paths = [a for a in args if not a.startswith("-")]
+    if paths and os.path.isfile(paths[0]):
+        controller.do_open(paths[0])
+    controller.load_selected = "--from-blender" in args
+    window.follow_blender(BlenderWatch(PreviewBridge()))
+    return window, controller
 
 
 def selftest():
@@ -831,9 +856,13 @@ def selftest():
     w2 = VariantEditorWindow(bridge=ib)
     w2.ask_unsaved = _no_prompt
     c2 = EditorController(w2, ib)
-    assert w2._import_serial == 7, "must prime from the CURRENT serial, not replay old imports"
+    # a window with nothing open takes the skin that is already on the model
     w2._poll_blender()
-    assert w2.model.seed != 36 or w2.current_path is None, "same serial must not re-trigger"
+    assert w2.current_path == fgm_io.SAMPLE_FGM and w2.model.seed == 36, w2.current_path
+    w2.model.seed = 5
+    w2._poll_blender()
+    assert w2.model.seed == 5, "same serial must not re-trigger"
+    w2.load_model(VariantModel.template(), None)
     ib.state = dict(ib.state, serial=8)          # Blender imported something
     w2._poll_blender()
     assert w2.current_path == fgm_io.SAMPLE_FGM, w2.current_path

@@ -9,6 +9,7 @@ runnable without the game data present.
 """
 import json
 import os
+import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -19,7 +20,7 @@ import _paths  # noqa: E402  (vendored: generated output stays inside the packag
 OUT = _paths.layerjson_dir()
 
 
-def export_from_folder(folder, species, sex="Female", out_dir=OUT, aliases=(), filename=None):
+def export_from_folder(folder, species, sex="Female", out_dir=OUT, aliases=(), filename=None, layers_file=None):
     """Write a LayerJSON from a folder YOU extracted -- no game install needed.
 
     PREFERRED over `export()`: it works for modded, hybrid and custom species, and does not depend
@@ -31,7 +32,7 @@ def export_from_folder(folder, species, sex="Female", out_dir=OUT, aliases=(), f
     than the folder name, which is the usual case for hybrids.
     """
     os.makedirs(out_dir, exist_ok=True)
-    layers = layer_chain.resolve_from_folder(folder, sex)
+    layers = layer_chain.resolve_from_folder(folder, sex, layers_file)
     path = os.path.join(out_dir, filename or f"{species}_{sex}.json")
     with open(path, "w") as fh:
         json.dump({"species": species, "sex": sex, "aliases": [str(a) for a in aliases],
@@ -111,19 +112,42 @@ def selftest():
     print(f"selftest ok - {path}")
 
 
-def species_sex_from_path(folder):
-    """('Herrerasaurus', 'Female') from an extracted folder path.
+def _split_sex(name):
+    """("Spinosaurus", "Juvenile") from "Spinosaurus_Juvenile". The sex is None when it names none."""
+    tokens = [t for t in re.split(r"[_\s-]+", name) if t]
+    if tokens and tokens[-1].lower() in ("female", "male", "juvenile"):
+        return name[:-len(tokens[-1])].rstrip("_- "), tokens[-1].capitalize()
+    return name, None
 
-    Extractions are `<...>/<Species>/<Sex>` for split species and `<...>/<Species>` for sexless
-    ones (IndominusRex has no Female/ subfolder). So a trailing Female/Male/Juvenile names the SEX
-    and the species is its parent; anything else IS the species, defaulting to Female -- which is
-    only a label in the filename and the `sex` field, since lookup matches on `species`.
+
+def species_sex_from_file(path):
+    """('Spinosaurus', 'Juvenile') from `spinosaurus_juvenile_layers.dinosaurmateriallayers`."""
+    stem, sex = _split_sex(re.sub(r"_layers$", "", os.path.basename(path)[:-len(layer_chain.LAYERS_EXT)], flags=re.I))
+    return "".join(t[:1].upper() + t[1:] for t in stem.split("_")), sex
+
+
+def species_sex_from_path(folder):
+    """('Spinosaurus', 'Juvenile') from an extracted folder.
+
+    The game's own file decides, because people rename folders: `spinosaurus_juvenile_layers
+    .dinosaurmateriallayers` is a juvenile Spinosaurus whether it sits in `Spinosaurus_Juvenile`,
+    `Spinosaurus/Juvenile` or `Testy`. Its species is also the one in the mesh's name, which is what
+    the lookup matches. Only the whole folder name `Juvenile` used to count as a sex, so the first of
+    those became a species "Spinosaurus_Juvenile", Female.
+
+    The folder gives the sex when the file names none, and the capital letters when both agree.
     """
     folder = os.path.normpath(folder).rstrip(os.sep)
-    base = os.path.basename(folder)
-    if base.lower() in ("female", "male", "juvenile"):
-        return os.path.basename(os.path.dirname(folder)), base.capitalize()
-    return base, "Female"
+    named, sex = _split_sex(os.path.basename(folder))
+    if not named:                                       # .../<Species>/<Sex>
+        named, _ = _split_sex(os.path.basename(os.path.dirname(folder)))
+    found = layer_chain.find_layers_file(folder, sex) if os.path.isdir(folder) else None
+    if found:
+        species, file_sex = species_sex_from_file(found)
+        sex = file_sex or sex
+        if species and species.lower() != re.sub(r"[\W_]", "", named).lower():
+            named = species
+    return named, sex or "Female"
 
 
 if __name__ == "__main__":

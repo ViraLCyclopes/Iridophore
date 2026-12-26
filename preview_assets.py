@@ -15,6 +15,7 @@ Run:  python preview_assets.py   -> selftest ok
 """
 import json
 import os
+import re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PARENT = os.path.join(HERE, "vendor")           # the vendored research modules, inside the package
@@ -121,10 +122,13 @@ def layerjson_dirs():
 
 
 def vendor_path():
-    """Make the vendored modules importable."""
+    """Make the vendored modules importable, ahead of any older copies.
+
+    The research folder above this one has its own export_layers.py, and can be on the path first.
+    """
     import sys
-    if PARENT not in sys.path:
-        sys.path.insert(0, PARENT)
+    if sys.path[0] != PARENT:
+        sys.path[:] = [PARENT] + [p for p in sys.path if p != PARENT]
 
 
 def layers_json_for(species, sex=None):
@@ -161,15 +165,85 @@ def _layers_entry(species, sex=None):
     return hits[0]
 
 
-def _layers_folder(folders, sex):
-    """The first folder holding a layer definition for this sex, or for no sex in particular."""
+def _flat(text):
+    """Lower case without separators: the mesh is `indominus_rex_female_L0`, the species IndominusRex."""
+    return re.sub(r"[_\-\s]", "", (text or "").lower())
+
+
+def _closest(stems, mesh, sex=None):
+    """The file stem for the same dinosaur as `mesh`, then for the same sex, then for no sex at all.
+
+    People extract several dinosaurs, or both sexes, into one folder.
+    """
+    name, sex = _flat(mesh), (sex or sex_from_object_name(mesh) or "").lower()
+
+    def score(stem):
+        key = species_key(stem) or ""
+        own = (sex_from_object_name(stem) or "").lower()
+        return len(key) if key in name else 0, 2 if own == sex else 0 if own else 1
+    return max(sorted(stems), key=score)
+
+
+def layers_file(folders, mesh, sex=None, own=None):
+    """The game's own `.dinosaurmateriallayers` for the dinosaur named `mesh`, or None.
+
+    `own` is the folder the model was imported from. A single file there is the model's whatever it
+    is called. Any other folder may hold another dinosaur, so there the name has to agree.
+    """
     vendor_path()
     import layer_chain
+    sex = sex or sex_from_object_name(mesh)
     for folder in folders:
-        found = layer_chain.find_layers_file(folder, sex) if folder and os.path.isdir(folder) else None
-        if found and layer_chain.named_sex(found) in (None, sex.lower()):
-            return folder
+        if not folder or not os.path.isdir(folder):
+            continue
+        files = {}
+        for name in os.listdir(folder):
+            if name.lower().endswith(layer_chain.LAYERS_EXT):
+                stem = name[:-len(layer_chain.LAYERS_EXT)]
+                files[re.sub(r"_layers$", "", stem, flags=re.I)] = os.path.join(folder, name)
+        if not files:
+            continue
+        stem = _closest(files, mesh, sex)
+        if (species_key(stem) or "") not in _flat(mesh) and not (folder == own and len(files) == 1):
+            continue
+        if sex and sex_from_object_name(stem) not in (None, sex.capitalize()):
+            continue
+        return files[stem]
     return None
+
+
+_MADE = {}           # {layers file: (its and its layers' times, the LayerJSON made from it)}
+
+
+def layers_from_file(path, species=None, sex=None):
+    """Turn a `.dinosaurmateriallayers` into the LayerJSON the material is built from. Returns its path.
+
+    This is why nobody has to make a LayerJSON by hand. They go in a folder of their own, so they
+    never replace one the user made, and two dinosaurs of one species (a mod and the original) keep
+    their own.
+    """
+    import hashlib
+    import jwe3_config
+    vendor_path()
+    import export_layers
+    folder = os.path.dirname(os.path.abspath(path))
+    named, named_sex = export_layers.species_sex_from_file(path)
+    species, sex = species or named, (sex or named_sex or "Female").capitalize()
+    stamp = (species, sex, tuple(jwe3_config.get_dirs("swatch_dir")),
+             tuple(sorted((e.name, e.stat().st_mtime_ns) for e in os.scandir(folder)
+                          if "_layer" in e.name.lower())))
+    made = _MADE.get(path)
+    if made and made[0] == stamp and os.path.isfile(made[1]):
+        return made[1]
+    where = hashlib.sha1(os.path.normcase(os.path.abspath(path)).encode("utf-8")).hexdigest()[:8]
+    try:
+        out, _layers = export_layers.export_from_folder(
+            folder, species, sex, os.path.join(jwe3_config.config_dir(), "LayerJSON", "from_models"),
+            filename="%s_%s_%s.json" % (species, sex, where), layers_file=path)
+    except Exception as e:
+        raise AssetError("could not read %s: %s: %s" % (os.path.basename(path), type(e).__name__, e))
+    _MADE[path] = (stamp, out)
+    return out
 
 
 MASK_MARKER = ".playered_blendweights_["
@@ -179,8 +253,9 @@ class AssetError(Exception):
     """Preview assets could not be resolved. The message says exactly which piece is missing."""
 
 
-def detect_mask_prefix(folder):
-    """The real mask prefix used by the files in `folder`, or None if it holds no masks.
+def detect_mask_prefix(folder, mesh=None):
+    """The real mask prefix used by the files in `folder`, or None if it holds no masks. When the
+    folder holds several dinosaurs, `mesh` (an object name) says which one is meant.
 
     MUST be read off the files, never built from the species name: Baryonyx's masks are
     `baryonyx.playered_blendweights_[00]_R.png` but Psittacosaurus's are
@@ -189,11 +264,14 @@ def detect_mask_prefix(folder):
     """
     if not folder or not os.path.isdir(folder):
         return None
-    for name in sorted(os.listdir(folder)):
+    found = set()
+    for name in os.listdir(folder):
         low = name.lower()
         if low.endswith(".png") and MASK_MARKER in low:
-            return name[:low.index(MASK_MARKER)]
-    return None
+            found.add(name[:low.index(MASK_MARKER)])
+    if not found:
+        return None
+    return _closest(found, mesh) if mesh else min(found)
 
 
 SEX_TOKENS = ("female", "male", "juvenile")
@@ -330,7 +408,7 @@ def generate_layers_json(species, sex="Female", folder=None):
 
 
 def resolve_assets(model_species, model_sex=None, fgm_path=None, fgm_species=None,
-                   allow_generate=True, model_dir=None):
+                   allow_generate=True, model_dir=None, mesh=None, layers=None):
     """Everything a preview build will use, and WHERE each piece came from.
 
     Returns {"mask_dir", "mask_prefix", "mask_source", "layers_json", "layers_source",
@@ -351,19 +429,25 @@ def resolve_assets(model_species, model_sex=None, fgm_path=None, fgm_species=Non
 
     Folders 1 and 2 must hold masks whose prefix names the model's species. An unknown model
     species is an error, not a reason to use whatever folder happens to be configured.
+
+    The layers come from the `.dinosaurmateriallayers` in those same folders whenever there is one:
+    it is what the game reads for this very dinosaur, modded or not. The LayerJSON library is only
+    for a dinosaur extracted without it. `mesh` is the object's name, `layers` a file to use instead.
     """
     if not model_species:
         raise AssetError("cannot tell which species the Blender mesh is -- choose it in Species")
-    cross = bool(fgm_species and fgm_species.lower() != model_species.lower())
+    cross = bool(fgm_species and species_key(fgm_species) != species_key(model_species))
     notes = []
     mask_dir = mask_prefix = source = None
+    mesh = mesh or "%s_%s" % (model_species, model_sex or "")
+    fgm_dir = os.path.dirname(os.path.abspath(fgm_path)) if fgm_path and not cross else None
     if model_dir:
-        prefix = detect_mask_prefix(model_dir)
+        prefix = detect_mask_prefix(model_dir, mesh)
         if prefix:
             mask_dir, mask_prefix, source = model_dir, prefix, "the model's own folder"
-    if mask_dir is None and fgm_path and not cross:
-        folder = os.path.dirname(os.path.abspath(fgm_path))
-        prefix = detect_mask_prefix(folder)
+    if mask_dir is None and fgm_dir:
+        folder = fgm_dir
+        prefix = detect_mask_prefix(folder, mesh)
         if prefix and masks_match_species(prefix, model_species) is not False:
             mask_dir, mask_prefix, source = folder, prefix, "the .fgm's folder"
         elif prefix:
@@ -372,43 +456,50 @@ def resolve_assets(model_species, model_sex=None, fgm_path=None, fgm_species=Non
         folder, where, note = mask_source_for(model_species)
         if note:
             notes.append(note)
-        prefix = detect_mask_prefix(folder) if folder else None
+        prefix = detect_mask_prefix(folder, mesh) if folder else None
         if prefix and masks_match_species(prefix, model_species) is not False:
             mask_dir, mask_prefix, source = folder, prefix, where
         elif prefix:
             notes.append("%s holds %s masks, not %s" % (where, prefix, model_species))
 
     if mask_dir is None:
-        where = ("the folder holding %s, nor Textures/%s" % (os.path.basename(fgm_path or "?"), model_species)
-                 if fgm_path and not cross else "Textures/%s" % model_species)
         raise AssetError(
-            "no blend-weight masks for %s -- looked in %s%s.\nExtract the species (its models.ms2, "
-            "its *%sNN]_R.png masks and its FGMs all in one folder) and import the .fgm from there."
-            % (model_species, where, (" (" + "; ".join(notes) + ")") if notes else "", MASK_MARKER))
+            "The skin textures of %s are missing (files named *%s00]_R.png)%s%s. Extract the dinosaur's "
+            "whole .ovl with cobra-tools into one folder, then import the .ms2 and the .fgm from "
+            "there. Some dinosaurs keep them in a second .ovl: the female T. rex's are in "
+            "TyrannosaurusRexJWE.ovl. Extract both into the same folder"
+            % (model_species, MASK_MARKER, " in " + fgm_dir if fgm_dir else "",
+               " (" + "; ".join(notes) + ")" if notes else ""))
 
-    entry = _layers_entry(model_species, model_sex)
-    layers_json = entry[2] if entry else None
-    layers_source, layers_note = "LayerJSON library", ""
-    if entry and model_sex and entry[1] and entry[1] != model_sex.lower():
-        src = _layers_folder((model_dir, mask_dir), model_sex)
-        if src and allow_generate:
-            layers_json = generate_layers_json(model_species, model_sex, folder=src)
-            layers_source = "generated from %s" % src
-        elif src:
-            layers_note = "%s layers will be made from the model's folder on Build" % model_sex
-        else:
-            layers_note = ("%s layers on a %s: some scales and colours will be wrong. Extract its "
-                           "*.dinosaurmateriallayers file next to the model and import again"
-                           % (entry[1].capitalize(), model_sex))
-    if layers_json is None and allow_generate:
-        # Prefer the folder the assets actually came from -- the model's own folder if we know it,
-        # otherwise the .fgm's. Both normally hold the .dinosaurmateriallayers file.
-        src = model_dir or (os.path.dirname(os.path.abspath(fgm_path)) if fgm_path else None)
-        layers_json = generate_layers_json(model_species, model_sex, folder=src)
-        layers_source = "generated from %s" % (src or "the game")
-    if layers_json is None:
-        raise AssetError("no LayerJSON for %s -- run:  python export_layers.py %s"
-                         % (model_species, model_species))
+    folders = (model_dir, mask_dir, fgm_dir)
+    found = layers or layers_file(folders, mesh, model_sex, own=model_dir)
+    entry = None if found else _layers_entry(model_species, model_sex)
+    if not found and not entry:                 # another sex's file is still this dinosaur
+        found = layers_file(folders, _flat(model_species), own=model_dir)
+    if found:
+        vendor_path()
+        import layer_chain
+        layers_source, layers_sex = found, layer_chain.named_sex(found)
+        layers_json = layers_from_file(found, model_species, layers_sex or model_sex) if allow_generate else None
+    elif entry:
+        layers_source, layers_sex, layers_json = "LayerJSON library", entry[1], entry[2]
+    else:
+        layers_source, layers_sex, layers_json = "the game", None, None
+        try:
+            if allow_generate:
+                layers_json = generate_layers_json(model_species, model_sex)
+        except AssetError:
+            pass
+        if layers_json is None:
+            raise AssetError(
+                "The layer list of %s is missing (a file ending in .dinosaurmateriallayers). Extract the "
+                "dinosaur's whole .ovl with cobra-tools into the folder with its textures (%s), then "
+                "import again" % (model_species, mask_dir))
+    layers_note = ""
+    if model_sex and layers_sex and layers_sex.lower() != model_sex.lower():
+        layers_note = ("%s layers on a %s: some scales and colours will be wrong. Extract its "
+                       "*.dinosaurmateriallayers file next to the model and import again"
+                       % (layers_sex.capitalize(), model_sex))
     return {"mask_dir": mask_dir, "mask_prefix": mask_prefix, "mask_source": source,
             "layers_json": layers_json, "layers_source": layers_source,
             "layers_note": layers_note, "notes": notes}
@@ -459,12 +550,34 @@ def species_from_object_name(name, species_list=None):
     # Compare with separators stripped: the species is "IndominusRex" but cobra-tools names the
     # mesh "indominus_rex_female_ob0_L0", so a plain substring test never matches a multi-word
     # species.
-    low = name.lower().replace("_", "").replace("-", "").replace(" ", "")
-    best = None
+    def flat(text):
+        return text.lower().replace("_", "").replace("-", "").replace(" ", "")
+    low, best = flat(name), None
     for sp in (species_list if species_list is not None else previewable_species()):
-        if sp.lower().replace("_", "") in low and (best is None or len(sp) > len(best)):
+        if flat(sp) in low and (best is None or len(sp) > len(best)):
             best = sp
     return best
+
+
+def species_of_mesh(name, folder=None, fallback=None):
+    """The dinosaur an imported mesh is. `folder` is where the model came from, `fallback` the .fgm's species.
+
+    The game's own files in that folder decide, so a dinosaur needs no LayerJSON to be known, and
+    `spinosaurusjwr` is not taken for the Spinosaurus that happens to be in the library.
+    """
+    own = None
+    if folder:
+        found = layers_file([folder], name, own=folder)
+        if found:
+            import export_layers
+            own = export_layers.species_sex_from_file(found)[0]
+        else:
+            own = detect_mask_prefix(folder, name)
+    if not own:
+        return species_from_object_name(name) or fallback
+    key = species_key(own)
+    known = [s for s in previewable_species() + [fallback] if species_key(s) == key]
+    return known[0] if known else own[:1].upper() + own[1:]
 
 
 def sex_from_object_name(name):
@@ -474,6 +587,32 @@ def sex_from_object_name(name):
         if sex in low:
             return sex.capitalize()
     return None
+
+
+def body_for(bodies, active=None, visible=False, species=None, sex=None):
+    """The body mesh a skin goes on, from the object names of every body in the scene.
+
+    `active` is the active object. cobra-tools leaves the last mesh it made active, which is the
+    hidden `..._airliftstraps_L5`: skins used to land there, reported as done, with the body
+    untouched. So only a mesh the user can see counts as their choice. Straps, fins or feathers of
+    a dinosaur mean its body.
+    """
+    def model(name):                     # `deinonychus_female_L0: fur` -> `deinonychus_female`
+        return re.sub(r"(_ob\d+)?_L\d+(?!\d).*$", "", name, flags=re.I | re.S).lower()
+
+    if visible and active in bodies:
+        return active
+    mine = []
+    if active:
+        own = model(active)
+        same = [model(b) for b in bodies if own == model(b) or own.startswith(model(b) + "_")]
+        mine = [b for b in bodies if same and model(b) == max(same, key=len)]
+    if mine and visible:
+        return pick_target_object(mine, species, sex)
+    best = pick_target_object(bodies, species, sex)
+    if mine and not (best and species and _flat(species) in _flat(best)):
+        return pick_target_object(mine, species, sex)
+    return best
 
 
 def pick_target_object(names, species=None, sex=None):
@@ -548,6 +687,7 @@ def selftest():
     # multi-word species: cobra-tools names the mesh with underscores, the species has none
     assert species_from_object_name("indominus_rex_female_ob0_L0", ["IndominusRex"]) == "IndominusRex"
     assert species_from_object_name("indominusrex_female_ob0_L0", ["IndominusRex"]) == "IndominusRex"
+    assert species_from_object_name("distortusrex_L0: ", ["Distortus Rex"]) == "Distortus Rex"
     assert pick_target_object(["indominus_rex_female_ob0_L0", "Cube"], "IndominusRex", "Female") \
         == "indominus_rex_female_ob0_L0"
     assert sex_from_object_name("baryonyx_female_ob0_L0") == "Female"

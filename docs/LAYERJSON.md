@@ -1,4 +1,11 @@
-# LayerJSON — why the preview paints teeth and tongues, and how to fix it
+# LayerJSON
+
+**You normally never need this page.** Since 1.9.0 the add-on and the editor read the 16 skin layers straight from the
+dinosaur's own `.dinosaurmateriallayers` file, in the folder you extracted. A LayerJSON is the same list as a separate file.
+It belongs to the skin that Blender builds, not to the link between Blender and the editor. It is only used for a dinosaur
+whose folder has no `.dinosaurmateriallayers`, or when you pick one yourself under **LayerJSON (advanced)** in the editor.
+
+The rest explains what goes wrong when neither is there.
 
 ## The symptom
 
@@ -26,62 +33,29 @@ species holding its 16 resolved layers, each carrying its `swatch_colour_weight`
 `colourWeight = 1.0`, which grades every texel — so the veto never applies and the mouth gets
 painted. The preview still looks authoritative, which is what makes this worth knowing about.
 
-Only a handful of LayerJSONs ship. Any species without one shows this.
+Only a handful of LayerJSONs ship. A species without one, and without its `.dinosaurmateriallayers`, shows this.
 
 ## Fix: generate the file
 
+Extract the dinosaur's whole `.ovl` into one folder and open the variant from there. Then there is nothing to generate.
+
+To make one by hand, give the exporter the extracted folder. **LayerJSON (advanced) ▸ Generate LayerJSON from folder** in the editor does the same:
+
     cd "...\Variant Research\VariantEditor\vendor"
-    python export_layers.py Herrerasaurus
+    python export_layers.py "D:\path\to\Spinosaurus_Juvenile"
 
-Takes several species at once: `python export_layers.py Herrerasaurus Albertosaurus Dimetrodon`.
-Output lands in `LayerJSON/`, which is where the editor looks.
+The folder needs the `.dinosaurmateriallayers` file and the layer `.fgm` files. This also works for hybrids, mods,
+males, juveniles and species without a sex.
 
-**This is a desktop step, not a Blender one.** Importing a species in Blender builds materials
-inside Blender; it does not produce a LayerJSON.
+**The species and sex come from the game's own file name**, not from what you called the folder.
+`spinosaurus_juvenile_layers.dinosaurmateriallayers` gives Spinosaurus, Juvenile in any folder. If the file names no
+sex, a folder called `Juvenile`, `Male`, `Spinosaurus_Male` and so on supplies it, and otherwise it is Female.
 
-### Hybrids, modded and sexless species
+Before 1.8.1 only a folder called exactly `Juvenile` counted, so `Spinosaurus_Juvenile` made
+`Spinosaurus_Juvenile_Female.json`. Those files do no harm. You can delete them.
 
-`export_layers.py <Species>` resolves the game's own OVL layout and assumes `Female`. For anything
-custom — or a species with no `Female` / `Male` / `Juvenile` split, like IndominusRex — use
-`export_from_folder` and point it at the extracted species folder instead:
-
-```python
-cd "...\Variant Research\VariantEditor\vendor"
-python -c "import export_layers; print(export_layers.export_from_folder(r'D:\path\to\YourHybrid', 'YourHybrid')[0])"
-```
-
-**Leave `sex` at its default even if your species is sexless.** It only affects the filename and a
-field inside the file. `preview_assets.layers_json_for()` tries `<Species>_<Sex>.json` first, then
-falls back to **any** file beginning `<species>_`, so `YourHybrid_Female.json` is found regardless.
-
-The folder must be the extracted species folder — the one with the layer FGMs and the
-blend-weight masks, i.e. the same folder you point `apply_variant_all` at.
-
-### Males and juveniles
-
-The command line only ever writes **Female** — `export()` defaults to `sex="Female"` and the CLI
-does not expose the argument. For the other sexes, call the function:
-
-```python
-python -c "import export_layers; print(export_layers.export('Herrerasaurus', 'Male')[0])"
-python -c "import export_layers; print(export_layers.export('Herrerasaurus', 'Juvenile')[0])"
-```
-
-Modded species, same idea, pointed at that sex's folder:
-
-```python
-python -c "import export_layers; print(export_layers.export_from_folder(r'D:\path\to\Species\Male', 'Herrerasaurus', 'Male')[0])"
-```
-
-**You may not need them.** `layers_json_for()` falls back to *any* file starting `<species>_`, so
-with only the Female file present a Male preview silently uses the Female layer stack. That is
-usually harmless — layer and swatch assignment is typically shared across sexes, so mouth and claw
-protection still works — but it is not guaranteed and nothing announces it.
-
-**Match the name in the editor's species box, not the folder.** Males and juveniles are separate
-species rows in this game (`Minmi` 334, `Minmi_Male` 1334, `Minmi_Juvenile` 2334). If the box reads
-`Herrerasaurus_Male`, the prefix match is looking for `herrerasaurus_male_*`, so a plain
-`Herrerasaurus_Male.json` will NOT be found. Align the filename to whatever the box shows.
+The file goes in your LayerJSON folder. `python export_layers.py Herrerasaurus` still reads the Female from the
+installed game, for species whose OVL holds its layers.
 
 ## Check it worked
 

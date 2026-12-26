@@ -8,9 +8,14 @@ and re-grades it (`blender_palette_nodes`) on an object that must already exist 
 
 WHY A SOCKET AND NOT A DIRECT CALL. The editor is a plain `python` process; Blender's `bpy` only
 exists inside Blender's own process and can only be touched from Blender's main thread. So the
-editor talks over a socket, and a background thread inside Blender receives bytes off the wire and
-hands decoded commands to the main thread via `bpy.app.timers` -- the only supported way to get work
-onto Blender's main thread from outside it (see the `jwe3-blender-bridge` memory).
+editor talks over a socket, and a `bpy.app.timers` callback on the main thread answers it.
+
+WHY NO THREAD. Up to 1.8.1 a background thread received the requests. That is not safe in Blender
+4.5: it lets go of Python's lock while an operator runs, and if any other Python thread runs just
+then, operators call Python without the lock and Blender crashes (EXCEPTION_ACCESS_VIOLATION in
+`BPY_context_member_get`). cobra-tools' .ms2 import runs hundreds of operators. With a busy thread
+it crashed on the first import, with our nearly idle one rarely. 5.2 is not affected. So nothing
+here may leave a thread running. (cobra-tools has a logging thread of its own, `utils/logs.py`.)
 
 MESSAGE FRAMING (exact -- Task 5's `preview_bridge.py` client MUST match this):
 
@@ -91,16 +96,14 @@ importable by plain `python` outside Blender for the headless sanity check at th
 import glob
 import json
 import os
-import queue
 import shutil
 import socket
 import struct
 import sys
-import threading
 
 HOST = "127.0.0.1"
 PORT = 8990
-DRAIN_INTERVAL = 0.1  # seconds between bpy.app.timers drain-queue re-fires
+DRAIN_INTERVAL = 0.1  # seconds between looks for a request
 
 # NO bl_info here on purpose. The add-on is the whole folder and `__init__.py` carries it; a second
 # bl_info in a submodule makes Blender offer the add-on twice, which is how you end up with two
@@ -108,9 +111,7 @@ DRAIN_INTERVAL = 0.1  # seconds between bpy.app.timers drain-queue re-fires
 
 # Module-level state (Blender add-ons are singletons per session; no class needed).
 _server_sock = None
-_server_thread = None
-_stop_event = threading.Event()
-_command_queue = queue.Queue()
+_port = None          # where this Blender listens: PORT, or the next free one if another Blender has it
 def _on_load_post(*_args):
     """Drop cached datablocks when Blender loads a file (File > New / Open / revert).
 
@@ -200,44 +201,28 @@ def _send_message(conn, obj):
     conn.sendall(struct.pack(">I", len(body)) + body)
 
 
-def _server_loop():
-    """Background thread: accept connections, decode one framed request each, queue for main thread.
+def _listen():
+    """Open this Blender's own port: PORT, or one of the nine after it. Returns the socket or None.
 
-    Runs entirely off Blender's main thread, so it must never touch bpy directly.
+    SO_REUSEADDR on Windows lets several programs listen on ONE port. With two Blenders open, the
+    editor then talked to either of them, and its sliders changed the wrong scene.
     """
-    global _server_sock
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind((HOST, PORT))
-    sock.listen(5)
-    sock.settimeout(0.5)  # so the loop can notice _stop_event without blocking forever
-    _server_sock = sock
-
-    while not _stop_event.is_set():
+    global _port
+    for port in range(PORT, PORT + 10):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR if exclusive is None else exclusive, 1)
         try:
-            conn, _addr = sock.accept()
-        except socket.timeout:
-            continue
+            sock.bind((HOST, port))
+            sock.listen(64)               # requests wait here while Blender is busy
         except OSError:
-            break  # socket was closed out from under us (unregister)
-
-        try:
-            msg = _recv_message(conn)
-        except Exception:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            sock.close()
             continue
-
-        if msg is None:
-            try:
-                conn.close()
-            except Exception:
-                pass
-            continue
-
-        _command_queue.put((conn, msg))
+        sock.setblocking(False)
+        _port = port
+        return sock
+    _port = None
+    return None
 
 
 def _norm_obj_name(name):
@@ -274,6 +259,35 @@ def _resolve_object(name):
     if len(partial) == 1:
         return partial[0], []
     return None, [o.name for o in (partial or meshes)][:10]
+
+
+def _has_skin(mat):
+    """True for a material this add-on built: layers, ready for a grade."""
+    return mat is not None and mat.node_tree is not None and "jwe3_last_layer" in mat
+
+
+def _target_body(species=None, sex=None):
+    """Name of the body mesh a skin goes on, or None. See `preview_assets.body_for`."""
+    import bpy
+    import re
+    import blender_parts
+    import preview_assets
+
+    def is_body(o):
+        part = re.sub(r"\.\d{3}$", "", blender_parts.mesh_part_name(o))      # an import done twice
+        return ":" in o.name and blender_parts.PART_TOKENS.get(part or "body") == ""
+
+    meshes = [o for o in bpy.data.objects if o.type == "MESH" and "joint" not in o.name.lower()]
+    bodies = [o.name for o in meshes if is_body(o)] or [       # names from an older cobra-tools
+        o.name for o in meshes if re.search(r"_L\d", o.name) and "airliftstraps" not in o.name.lower()]
+    active = getattr(bpy.context, "active_object", None)
+    if active is None or active.type != "MESH":
+        return preview_assets.body_for(bodies, species=species, sex=sex)
+    visible = active.visible_get()
+    if visible and ":" not in active.name and (_has_skin(active.active_material) or
+                                               _model_texture_dir(active.name)):
+        return active.name                                     # a body the user renamed
+    return preview_assets.body_for(bodies, active.name, visible, species, sex)
 
 
 def _model_bounds(obj, folder):
@@ -347,6 +361,8 @@ def _build_on_object(object_name, mask_dir, mask_prefix, layers_json, base_diffu
         kw.update(measured)
         kw["mat_name"] = "JWE3_Captured_" + obj.name
     mat = build_from_json(layers_json, mask_dir, mask_prefix, **kw)
+    if mat is not None:
+        mat["jwe3_mask_dir"] = os.path.abspath(mask_dir)
     if skin_name:
         mat["jwe3_variantset"] = skin_name
 
@@ -450,6 +466,18 @@ def texture_limit_warning(mat):
             "allows %d. Tick Light (colours only) in the JWE3 panel, or switch the render engine to "
             "Cycles and use the Rendered view, or set Preferences > System > Backend to Vulkan"
             % (needed, limit))
+
+
+def swatch_warning(mat):
+    """Say so when the shared scale textures are missing. Without them the skin comes out smooth."""
+    from blender_layer_nodes import live_layers, missing_swatches
+    layers = [layer for _tree, layer in live_layers(mat)]
+    missing = missing_swatches(layers)
+    if not missing:
+        return ""
+    return ("%d of %d layers have no scale textures, so the skin looks smooth and its colours are off. Extract "
+            "SwatchLibrary.ovl and set Swatch Library folder in the add-on's preferences"
+            % (len(missing), len(layers)))
 
 
 def _light_enabled():
@@ -690,27 +718,34 @@ def _grade_current(block):
 def _cmd_grade(cmd):
     """Handle {"cmd": "grade", "block": {...}} -- must run on Blender's main thread.
 
-    With "object", the grade is CONDITIONAL on the last built material still being that object's
-    active material. The last build may have been replaced since -- by a File > Import onto another
-    mesh, or a Build from another editor state -- and an unconditional grade would recolour the
-    wrong mesh with this document. Older editors send no "object" and keep the old behaviour.
+    With "object", the grade goes to that object's own material and nowhere else, whoever put it
+    there: the editor's Build, File > Import, or an earlier session. It used to be refused unless
+    the editor had built the material itself, so the sliders did nothing after an import. Older
+    editors send no "object" and grade the last material built.
     """
-    target = cmd.get("object")
+    global _current_mat, _current_grade
+    block, target = cmd["block"], cmd.get("object")
     if target:
         obj, _candidates = _resolve_object(target)
-        current = _current_mat
+        mat = obj.active_material if obj is not None else None
+        if not _has_skin(mat):
+            return {"ok": False, "error": "%r has no JWE3 skin yet - press Build" % target}
         try:
-            same = obj is not None and current is not None and obj.active_material == current
+            same = mat == _current_mat
         except ReferenceError:            # the material was freed (File > New, undo)
             same = False
         if not same:
-            return {"ok": False,
-                    "error": "stale target: the last built material is not on %r - press Build"
-                             % target}
-    if not _grade_current(cmd["block"]):
+            from blender_palette_nodes import GRADE_BODY
+            _current_mat = mat
+            _current_grade = next((n.name for n in mat.node_tree.nodes if n.name.startswith(GRADE_BODY)), None)
+        # The node group is named after this, and a second dinosaur must not take the first one's.
+        block = dict(block, species=mat.get("jwe3_mask_prefix") or block["species"])
+    if not _grade_current(block):
         return {"ok": False, "error": "build first"}
     if target:
         _light_after_grade(obj)
+        # Fur shells and fins cover the body, and they hold copies of its layers.
+        _remirror_derived(block, _model_texture_dir(obj.name) or "", body=obj)
     return {"ok": True}
 
 
@@ -744,6 +779,10 @@ def _model_texture_dir(object_name):
             seen.add(folder)
             if preview_assets.detect_mask_prefix(folder):
                 return folder
+        # A skin this add-on built keeps its images inside node groups, but remembers the folder.
+        folder = mat.get("jwe3_mask_dir")
+        if folder and preview_assets.detect_mask_prefix(folder):
+            return folder
     return None
 
 
@@ -1049,7 +1088,7 @@ def _import_part_variant(fgm_path, model, part, slot_index):
     return True, msg
 
 
-def _remirror_derived(block, species_dir, body_mat=None):
+def _remirror_derived(block, species_dir, body_mat=None, body=None):
     """Re-grade fur_shell/fur_fin after the body's layer stack was rebuilt. Returns (done, failed).
 
     WHY THIS IS NOT OPTIONAL. `fur_shell` and `fur_fin` do not own a layer stack: `mirror_layer_chain`
@@ -1065,12 +1104,17 @@ def _remirror_derived(block, species_dir, body_mat=None):
     `variant_parts.apply_variant_all` has always re-mirrored, and the docstrings say to run it after
     any body rebuild -- but nothing enforced that, and the failure is silent. This closes it at the
     source, so importing a body variant is self-consistent on its own.
+
+    `body` limits this to the fur of that dinosaur, for a scene with several.
     """
     import blender_parts
     import variant_parts
 
     done, failed = [], []
-    for obj in blender_parts.discover_parts().get("__derived__", []):
+    derived = blender_parts.discover_parts().get("__derived__", [])
+    if body is not None:
+        derived = [o for o in derived if _norm_obj_name(o.name) == _norm_obj_name(body.name)] or derived
+    for obj in derived:
         if not obj.data.materials or obj.data.materials[0] is None:
             continue
         mat = obj.data.materials[0]
@@ -1118,30 +1162,22 @@ def import_variant(fgm_path, object_name=None):
     if part:
         return _import_part_variant(fgm_path, model, part, slot_index)
 
-    # 1. Pick the target mesh. An explicit name wins; then the active selection if it is a JWE mesh
-    #    we recognise (which is what makes "select Baryonyx, import a Spino variant" work); then the
-    #    best match for the .fgm's own species.
+    # 1. Pick the target mesh. An explicit name wins; then the dinosaur the user selected (which is
+    #    what makes "select Baryonyx, import a Spino variant" work); then the .fgm's own species.
+    object_name = object_name or _target_body(fgm_species, fgm_sex)
     if not object_name:
-        obj = getattr(bpy.context, "active_object", None)
-        if obj is not None and obj.type == "MESH" and preview_assets.species_from_object_name(obj.name):
-            object_name = obj.name
-        else:
-            names = [o.name for o in bpy.data.objects
-                     if o.type == "MESH" and "joint" not in o.name.lower()]
-            object_name = preview_assets.pick_target_object(names, fgm_species, fgm_sex)
-    if not object_name:
-        return False, ("no %s mesh found -- import the model (.ms2) first, or select the mesh you "
-                       "want this variant applied to" % fgm_species)
+        return False, "No dinosaur in the scene. Import its models.ms2 first (File > Import, from cobra-tools)"
 
     # 2. TEXTURES FOLLOW THE MODEL, COLOUR FOLLOWS THE FGM. The masks/LayerJSON belong to the mesh
     #    in front of you (its UVs, its blend weights); using the .fgm's species here would paint
     #    Spinosaurus masks onto a Baryonyx and produce garbage.
-    model_species = preview_assets.species_from_object_name(object_name) or fgm_species
+    model_dir = _model_texture_dir(object_name)
+    model_species = preview_assets.species_of_mesh(object_name, model_dir, fgm_species)
     model_sex = preview_assets.sex_from_object_name(object_name) or fgm_sex
     try:
         assets = preview_assets.resolve_assets(
             model_species, model_sex, fgm_path=fgm_path, fgm_species=fgm_species,
-            model_dir=_model_texture_dir(object_name))
+            model_dir=model_dir, mesh=object_name)
     except preview_assets.AssetError as e:
         return False, str(e)
 
@@ -1173,14 +1209,15 @@ def import_variant(fgm_path, object_name=None):
     # Rebuilding the body above orphaned the mirrored layer chains in fur_shell/fur_fin. Put them
     # back before returning -- see _remirror_derived. Textures come from the same folder the masks
     # did, which is the mesh's own import folder, so this needs nothing the caller has to supply.
-    remirrored, remirror_failed = _remirror_derived(block, mask_dir)
+    remirrored, remirror_failed = _remirror_derived(block, mask_dir, body=target)
 
     # Publish it so an open editor window can follow this import (it polls "state").
     _last_import = {"path": fgm_path, "object": object_name, "species": model_species,
                     "sex": model_sex, "serial": _last_import["serial"] + 1}
 
     exact = _gradient_word(block) + _gradient_suffix(block)
-    cross = "" if (fgm_species or "").lower() == (model_species or "").lower() else \
+    same = preview_assets.species_key(fgm_species) == preview_assets.species_key(model_species)
+    cross = "" if same else \
             "  [%s colours on the %s model]" % (fgm_species, model_species)
     derived = ""
     if remirrored:
@@ -1191,6 +1228,42 @@ def import_variant(fgm_path, object_name=None):
     return True, "%s seed %d/%d -> %s (%s textures) -- gradient %s%s%s%s" % (
         os.path.basename(fgm_path), model.seed, model.complexity, object_name,
         model_species, exact, cross, derived, "  [%s]" % warning if warning else "")
+
+
+def import_layers(path):
+    """Put a dinosaur's 16 skin layers on it from its `.dinosaurmateriallayers`, without a variant.
+
+    Returns (ok, message). This is the skin before the game colours it.
+    """
+    import bpy
+    import preview_assets
+    preview_assets.vendor_path()
+    import export_layers
+    from preview_bridge import model_to_block
+    from variant_model import VariantModel
+
+    species, sex = export_layers.species_sex_from_file(path)
+    object_name = _target_body(species, sex)
+    if not object_name:
+        return False, "No dinosaur in the scene. Import its models.ms2 first (File > Import, from cobra-tools)"
+    model_dir = _model_texture_dir(object_name)
+    model_species = preview_assets.species_of_mesh(object_name, model_dir, species)
+    try:
+        assets = preview_assets.resolve_assets(
+            model_species, preview_assets.sex_from_object_name(object_name) or sex, fgm_path=path,
+            fgm_species=species, model_dir=model_dir, mesh=object_name, layers=path)
+    except preview_assets.AssetError as e:
+        return False, str(e)
+    if _build_on_object(object_name, assets["mask_dir"], assets["mask_prefix"], assets["layers_json"]) is None:
+        return False, "object %r not found" % object_name
+    body = bpy.data.objects[object_name]
+    light = _apply_light(body, _current_mat)
+    # Fur copies the body's layers and always has a grade, so give it one that changes nothing.
+    plain = model_to_block(VariantModel(paletteStrength=0.0), model_species)
+    _done, failed = _remirror_derived(plain, assets["mask_dir"], body=body)
+    notes = [note for note in [assets["layers_note"], light] + failed if note]
+    return True, "%s -> %s, no variant yet%s" % (
+        os.path.basename(path), object_name, "  [%s]" % "; ".join(notes) if notes else "")
 
 
 def _cmd_objects(cmd):
@@ -1220,7 +1293,8 @@ def _cmd_state(cmd):
     The editor polls this so that importing a variant in Blender pulls that variant's settings into
     the open editor window. Cheap by design: a dict of plain values, no bpy access at all.
     """
-    return {"ok": True, "last_import": dict(_last_import)}
+    # `session` tells an import after a restart of Blender from the one the editor already saw.
+    return {"ok": True, "last_import": dict(_last_import, session=os.getpid())}
 
 
 def _cmd_selected(cmd):
@@ -1236,11 +1310,14 @@ def _cmd_selected(cmd):
     import bpy
     sel = [o for o in bpy.context.selected_objects
            if o.type == "MESH" and "joint_physics" not in o.name]
-    if not sel:
-        return {"ok": False, "error": "nothing selected in Blender -- click the model first"}
     obj = bpy.context.active_object
     if obj not in sel:
-        obj = sel[0]
+        obj = sel[0] if sel else None
+    # Right after an import nothing is selected, and the straps say nothing about the skin.
+    if obj is None or not any(key.startswith("jwe3_") for m in obj.data.materials if m for key in m.keys()):
+        obj = bpy.data.objects.get(_target_body() or "") or obj
+    if obj is None:
+        return {"ok": False, "error": "no dinosaur in Blender -- import its models.ms2 first"}
     mat = None
     for slot in obj.material_slots:
         if slot.material is not None:
@@ -1251,7 +1328,7 @@ def _cmd_selected(cmd):
     # jwe3_pattern_path/_fgm exactly so "what is on this mesh" can be answered later.
     info = {"object": obj.name, "material": mat.name if mat else None,
             "variant_path": None, "variant_fgm": None, "seed": None, "variant_index": None,
-            "pattern_path": None, "pattern_fgm": None}
+            "pattern_path": None, "pattern_fgm": None, "live": _has_skin(mat)}
     if mat is not None:
         for key, prop in (("variant_path", "jwe3_variant_path"), ("variant_fgm", "jwe3_variant_fgm"),
                           ("seed", "jwe3_seed"), ("variant_index", "jwe3_variant_index"),
@@ -1350,27 +1427,87 @@ def _execute_command(cmd):
 
 
 def _drain_queue():
-    """bpy.app.timers callback: runs on the main thread, executes queued commands, replies.
+    """bpy.app.timers callback, on the main thread: answer every request that is waiting.
 
-    Returns DRAIN_INTERVAL so Blender re-fires this timer; unregister() cancels it by returning
-    None once (see unregister below) or by bpy.app.timers.unregister.
+    Returns DRAIN_INTERVAL so Blender calls it again. unregister() cancels it.
     """
-    while True:
+    while _server_sock is not None:
         try:
-            conn, cmd = _command_queue.get_nowait()
-        except queue.Empty:
+            conn, _addr = _server_sock.accept()
+        except OSError:                   # nobody is waiting
             break
-        reply = _execute_command(cmd)
-        try:
-            _send_message(conn, reply)
-        except Exception:
-            pass
-        finally:
+        with conn:
             try:
-                conn.close()
-            except Exception:
-                pass
+                conn.settimeout(1.0)      # the editor sends at once. Anything else must not hold up Blender
+                cmd = _recv_message(conn)
+                if cmd is not None:
+                    _send_message(conn, _execute_command(cmd))
+            except (OSError, ValueError):
+                pass                      # it hung up, or it was not our editor
     return DRAIN_INTERVAL
+
+
+_editor = None        # the desktop editor `open_editor` started
+
+
+def _editor_python(env):
+    """A Python on this PC that can run the desktop editor, as a command, or None.
+
+    Blender's own cannot: it has no PyQt5.
+    """
+    import subprocess
+    for command in (["py", "-3.11"], ["py", "-3"], ["python"]):
+        try:
+            if subprocess.run(command + ["-c", "import PyQt5.QtWidgets, numpy, PIL"], env=env, timeout=30,
+                              capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                              ).returncode == 0:
+                return command
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return None
+
+
+def open_editor():
+    """Start `variant_editor.py` on the dinosaur in this scene. Returns (ok, message)."""
+    import subprocess
+    import tempfile
+    import bpy
+    import jwe3_config
+    global _editor
+    if _editor is not None and _editor.poll() is None:
+        return True, "The Variant Editor is already open"
+    if _port is None:
+        return False, "The slider editor cannot connect to this Blender. Close other Blender windows and restart it"
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONHOME", "PYTHONPATH")}
+    env["JWE3_BRIDGE_PORT"] = str(_port)  # this Blender, when several are open
+    cobra = jwe3_config.get("cobra_tools")
+    if cobra:                             # Blender knows its own add-ons, the editor cannot look
+        env[jwe3_config.ENV["cobra_tools"]] = cobra
+    python = _editor_python(env)
+    if python is None:
+        return False, ("The slider editor is a separate window and needs Python. Install Python 3.11 from "
+                       "python.org, then run this in a command prompt: py -3.11 -m pip install PyQt5 numpy pillow")
+    log = tempfile.TemporaryFile()
+    _editor = subprocess.Popen(python + [os.path.join(_here(), "variant_editor.py"), "--from-blender"],
+                               cwd=_here(), env=env, stdout=log, stderr=subprocess.STDOUT,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+    def watch(editor=_editor, tries=[0]):
+        """Without a console, an editor that dies while starting would leave no trace at all."""
+        tries[0] += 1
+        if editor.poll() is None:
+            return 1.0 if tries[0] < 15 else None
+        if editor.returncode:
+            log.seek(0)
+            text = log.read().decode(errors="replace").strip()
+            print(text)
+            if bpy.context.scene:
+                bpy.context.scene.jwe3_last_report = "The Variant Editor could not start: %s" % (
+                    text.splitlines() or ["no message"])[-1]
+        return None
+
+    bpy.app.timers.register(watch, first_interval=1.0)
+    return True, "Opening the Variant Editor. Its sliders change the model here"
 
 
 _ui_classes = []      # operator classes registered with Blender, torn down by unregister()
@@ -1378,6 +1515,7 @@ _ui_classes = []      # operator classes registered with Blender, torn down by u
 
 def _menu_func(self, context):
     self.layout.operator("jwe3.import_variant", text="JWE3 Variant (.fgm)")
+    self.layout.operator("jwe3.import_layers", text="JWE3 Material Layers (.dinosaurmateriallayers)")
     self.layout.operator("jwe3.import_pattern", text="JWE3 Pattern (.fgm)")
     self.layout.operator("jwe3.reload_patterns", text="JWE3 Patterns — Reload from disk")
 
@@ -1513,20 +1651,14 @@ def _register_ui():
             else:
                 col.label(text="Incomplete install — install the whole folder/zip, not a single "
                                ".py file", icon="ERROR")
-            col.prop(self, "layerjson_dir")
+            col.separator()
+            col.label(text="Set this once. Extract SwatchLibrary.ovl with cobra-tools and choose the folder:")
             col.prop(self, "swatch_dir")
+            col.separator()
+            col.label(text="Optional. Dinosaurs need nothing here: they are read from their own extracted folder")
             col.prop(self, "fur_library")
             col.prop(self, "extra_dirs")
-            # Which species the add-on can actually SEE. A species missing here builds from another
-            # animal's layer stack without erroring, so it belongs on screen, not in a log.
-            try:
-                import preview_assets
-                species = preview_assets.previewable_species()
-                col.label(text="Species with a LayerJSON: %d" % len(species),
-                          icon="CHECKMARK" if species else "ERROR")
-                col.label(text="        " + (", ".join(species) if species else "none found"))
-            except Exception as e:
-                col.label(text="LayerJSON scan failed: %s" % e, icon="ERROR")
+            col.prop(self, "layerjson_dir")
             try:
                 sys.path.insert(0, _here())
                 import jwe3_config
@@ -1613,17 +1745,65 @@ def _register_ui():
                     import light_maps
                     light_maps.set_enabled(self.light)
                 ok, msg = import_variant(self.filepath)
-                pink = texture_limit_warning(_current_mat) if ok and _current_mat else ""
+                warnings = [swatch_warning(_current_mat), texture_limit_warning(_current_mat)] \
+                    if ok and _current_mat else []
             except Exception as e:
                 self.report({"ERROR"}, "%s: %s" % (type(e).__name__, e))
                 return {"CANCELLED"}
             self.report({"INFO"} if ok else {"ERROR"}, msg)
-            if pink:
-                self.report({"WARNING"}, pink)
+            for warning in filter(None, warnings):
+                self.report({"WARNING"}, warning)
             return {"FINISHED"} if ok else {"CANCELLED"}
 
     bpy.utils.register_class(JWE3_OT_import_variant)
     _ui_classes.append(JWE3_OT_import_variant)
+
+    class JWE3_OT_import_layers(bpy.types.Operator):
+        """Put a dinosaur's 16 skin layers on the imported model, without a variant's colours"""
+        bl_idname = "jwe3.import_layers"
+        bl_label = "Import JWE3 Material Layers"
+        bl_options = {"REGISTER", "UNDO"}
+
+        filepath: bpy.props.StringProperty(subtype="FILE_PATH")
+        filter_glob: bpy.props.StringProperty(default="*.dinosaurmateriallayers", options={"HIDDEN"})
+
+        def invoke(self, context, event):
+            context.window_manager.fileselect_add(self)
+            return {"RUNNING_MODAL"}
+
+        def execute(self, context):
+            try:
+                ok, msg = import_layers(self.filepath)
+                warnings = [swatch_warning(_current_mat), texture_limit_warning(_current_mat)] if ok else []
+            except Exception as e:
+                self.report({"ERROR"}, "%s: %s" % (type(e).__name__, e))
+                return {"CANCELLED"}
+            self.report({"INFO"} if ok else {"ERROR"}, msg)
+            for warning in filter(None, warnings):
+                self.report({"WARNING"}, warning)
+            return {"FINISHED"} if ok else {"CANCELLED"}
+
+    bpy.utils.register_class(JWE3_OT_import_layers)
+    _ui_classes.append(JWE3_OT_import_layers)
+
+    class JWE3_OT_open_editor(bpy.types.Operator):
+        """Open the Variant Editor, a separate window with a slider for every colour setting. It
+        loads the skin on this dinosaur, and the model here follows the sliders"""
+        bl_idname = "jwe3.open_editor"
+        bl_label = "Edit with Sliders"
+
+        def execute(self, context):
+            context.window.cursor_set("WAIT")
+            try:
+                ok, msg = open_editor()
+            finally:
+                context.window.cursor_set("DEFAULT")
+            context.scene.jwe3_last_report = msg
+            self.report({"INFO"} if ok else {"ERROR"}, msg)
+            return {"FINISHED"} if ok else {"CANCELLED"}
+
+    bpy.utils.register_class(JWE3_OT_open_editor)
+    _ui_classes.append(JWE3_OT_open_editor)
 
     class JWE3_OT_import_pattern(bpy.types.Operator):
         """Load a JWE3 pattern .fgm and splice it over the target part's material"""
@@ -1844,7 +2024,7 @@ def _register_ui():
             if self.all_squares:
                 command.append("--all-squares")
             # The user may select something else while the bake runs.
-            obj = context.active_object
+            obj = bpy.data.objects.get(_target_body() or "") or context.active_object
             skin = []
             if self.colour:
                 command.append("--colour")
@@ -1977,6 +2157,7 @@ def _register_ui():
             col.separator()
             col.operator("jwe3.toggle_light", emboss=False,
                          icon="CHECKBOX_HLT" if _light_enabled() else "CHECKBOX_DEHLT")
+            col.operator("jwe3.open_editor", icon="OPTIONS")
             col.operator("jwe3.apply_variant_all", icon="MATERIAL")
             col.operator("jwe3.bake_layers", icon="IMAGE_DATA")
             row = col.row(align=True)
@@ -2023,17 +2204,13 @@ def _unregister_ui():
 
 
 def register():
-    global _server_thread
-    _stop_event.clear()
-    _server_thread = threading.Thread(target=_server_loop, name="jwe3-variant-listener", daemon=True)
-    _server_thread.start()
+    global _server_sock
+    _server_sock = _listen()
 
     import bpy
     # persistent=True is REQUIRED. Blender unregisters non-persistent timers whenever a file is
-    # loaded -- including File > New. The socket thread survives (it is a plain daemon thread and
-    # knows nothing about scenes), so it carries on accepting connections and queueing commands
-    # that nothing ever drains: the editor then hangs on connect with no error anywhere. Symptom
-    # is "the bridge stops working after File > New", cause is one missing keyword.
+    # loaded -- including File > New. The socket stays open, so without its timer the editor would
+    # connect and then wait for an answer that never comes, with no error anywhere.
     if not bpy.app.timers.is_registered(_drain_queue):
         bpy.app.timers.register(_drain_queue, first_interval=DRAIN_INTERVAL, persistent=True)
 
@@ -2046,7 +2223,10 @@ def register():
 
     _register_ui()      # preferences + File > Import > JWE3 Variant (.fgm)
 
-    print(f"JWE3 Variant Tools: listening on {HOST}:{PORT}")
+    if _port is None:
+        print(f"JWE3 Variant Tools: ports {PORT} to {PORT + 9} are all in use, so the slider editor cannot connect")
+    else:
+        print(f"JWE3 Variant Tools: listening on {HOST}:{_port}")
     print("JWE3 Variant Tools: File > Import > JWE3 Variant (.fgm)")
     if not _assets_reachable():
         print("JWE3 Variant Tools: WARNING -- INCOMPLETE INSTALL.\n"
@@ -2056,7 +2236,7 @@ def register():
 
 
 def unregister():
-    global _server_sock, _server_thread, _current_mat, _current_grade
+    global _server_sock, _current_mat, _current_grade
 
     import bpy
     _unregister_ui()
@@ -2070,17 +2250,12 @@ def unregister():
     except Exception:
         pass
 
-    _stop_event.set()
     if _server_sock is not None:
         try:
             _server_sock.close()
         except Exception:
             pass
         _server_sock = None
-
-    if _server_thread is not None:
-        _server_thread.join(timeout=2.0)
-        _server_thread = None
 
     _current_mat = None
     _current_grade = None
@@ -2094,6 +2269,4 @@ if __name__ == "__main__":
     import json as _json          # noqa: F401  (re-import here is deliberate: proves these are
     import socket as _socket      # noqa: F401  importable standalone, matching the lazy-bpy design)
     import struct as _struct      # noqa: F401
-    import threading as _threading  # noqa: F401
-    import queue as _queue        # noqa: F401
     print("listener module loads ok")

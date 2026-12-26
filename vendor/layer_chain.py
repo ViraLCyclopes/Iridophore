@@ -81,7 +81,7 @@ def _params_from_fgm_file(path):
     return {names[i]: [float(x) for x in vals[i].value] for i in range(len(names))}
 
 
-def resolve_from_folder(folder, sex=None):
+def resolve_from_folder(folder, sex=None, path=None):
     """The layer chain, built from a folder YOU extracted. No game install, no Dinosaurs.zip.
 
     This is the path the tools use. Reading the game's own OVL turned out to be unworkable: OVL
@@ -89,12 +89,13 @@ def resolve_from_folder(folder, sex=None):
     all), and depending on the installed game to preview a variant is wrong anyway -- it breaks for
     modded and custom species, which are the whole point.
 
-    The folder needs the `.dinosaurmateriallayers` file alongside the per-layer `.fgm` files.
+    The folder needs the `.dinosaurmateriallayers` file alongside the per-layer `.fgm` files. `path`
+    names that file when the caller has already chosen it.
     """
     from generated.formats.dinosaurmaterialvariants.structs.DinoLayersHeader import DinoLayersHeader
     from modules.formats.FGM import FgmContext
 
-    path = find_layers_file(folder, sex)
+    path = path or find_layers_file(folder, sex)
     if path is None:
         raise LayersNotFound(
             "no *%s file in %s\nExtract the species so that file sits alongside its .fgm files "

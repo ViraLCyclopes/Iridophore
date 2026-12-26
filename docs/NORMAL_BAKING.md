@@ -5,6 +5,10 @@
 3. Click **Bake Layer Maps**. Choose a new PNG path. In the file browser options choose 2K, 4K or 8K, **Base + layers** or **Layers only**, and OpenGL (+Y) or DirectX (-Y). Press Esc in the viewport to cancel a running bake.
 4. Load the OpenGL PNG as **Non-Color** with **Repeat** extension. Use the original **UV0** for both the Image Texture and the tangent-space Normal Map node. Switch older previews from LayerBake to UV0 and remove any U scaling. For numbered maps, open the `.1001.png` file with **Detect UDIMs** on, and Blender loads the set as one tiled image on the same UV0. Apply a combined bake once. Detail-only contains layer relief without base wrinkles.
 
+**Use this button, not Blender's own Bake.** Blender's Bake on the live skin draws hard, stepped lines where two kinds of
+scale meet. The game does not have them. On juvenile Spinosaurus frame 16351, an 8K map with such lines was 9.8 degrees off
+the game along them, and the map from **Bake Layer Maps** 2.1 degrees.
+
 Each map is one square. 4K gives 4096 × 4096. By default the baker writes only the first UV0 square, as `name.png`. Many bodies shift the second side one square over in U, so it reuses the same texture through Repeat. Use this single map for painting in Substance Painter.
 
 In game the two sides have different scales. Projected layers follow the position on the body, and UV layers with fractional tiling land differently when U moves by one. A shared map cannot hold both, so the second side shows believable scales in the wrong places. In Deinosuchus captures 24480 and 25643 its median error was 4.49 degrees with the shared map and 1.80 with its own.
@@ -47,6 +51,9 @@ Skins that replace layer settings were checked on Herrerasaurus frame 9600 and I
 The game can look rougher than `_Roughness`, mostly on scales, quills and claws. That is not in the map: the shader writes `max(roughness, max(|ddx N|², |ddy N|²)^0.333)` to stop shimmer, so it depends on the camera. With that rule added, Indoraptor's mean roughness error went from -0.028 to +0.003.
 
 Version 1.8.0 adds light mode, which shows skins from a small map it bakes itself. See [GUIDE.md](GUIDE.md), section 3.
+
+Versions 1.7.0 and 1.8.0 drew many bodies solid black in Cycles on Blender 4.5, because the live layers did not fit in
+its shader stack. 1.8.1 fixes that. The console line to look for is `out of SVM stack space`.
 
 Version 1.7.0 corrects skin colours and the live layers:
 

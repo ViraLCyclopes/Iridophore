@@ -110,6 +110,8 @@ def _fur_mask_png(species_dir):
     (measured in the fur shader's IR). The texture ships with only R and G split out.
     """
     want = "pbaseaotexture_g.png"
+    if not os.path.isdir(species_dir or ""):
+        return None
     for f in sorted(os.listdir(species_dir)):
         low = f.lower()
         if low.endswith(want) and "_fur." in low:
@@ -130,14 +132,15 @@ def _wire_fur_mask(pg, species_dir):
     nt = pg.id_data
     # Drop any mask node from a previous apply. `unsplice` only removes JWE3_Grade* nodes, so
     # without this every re-apply leaves another orphaned texture node behind.
+    img = None
     for old in [n for n in nt.nodes if n.name.startswith("JWE3_FurMask")]:
+        img = old.image
         nt.nodes.remove(old)
     path = _fur_mask_png(species_dir)
-    if not path:
-        return None
-    img = bpy.data.images.get(os.path.basename(path))
-    if img is None:
-        img = bpy.data.images.load(path, check_existing=True)
+    if path:
+        img = bpy.data.images.get(os.path.basename(path)) or bpy.data.images.load(path, check_existing=True)
+    elif img is None or os.path.isdir(species_dir or ""):
+        return None                       # no fur map. With the folder gone, the one in use stays
     img.colorspace_settings.name = "Non-Color"      # a mask, never sRGB
     tex = nt.nodes.new("ShaderNodeTexImage")
     tex.image, tex.label = img, "fur mask (pBaseAOTexture.G)"

@@ -103,17 +103,22 @@ JWE3 Variant (.fgm)* window and in the **JWE3** panel, and it stays as you set i
 
 The maps are kept in `%LOCALAPPDATA%\JWE3VariantTools\light_maps`. You can delete that folder at any time.
 
-### The single-variant shortcut
+### The quick way: one import
 
-**File ▸ Import ▸ JWE3 Variant (.fgm)** builds and grades in one step, picking the mesh itself (or
-using your selection if that object belongs to the same species). It also re-mirrors `fur_shell` and
-`fur_fin` automatically — the message ends `[re-mirrored fur_fin, fur_shell]` when it does.
+**File ▸ Import ▸ JWE3 Variant (.fgm)** builds and grades in one step. It finds the body mesh itself. With several
+dinosaurs in the scene, click the one you want first. The skin's fur, fins and shells follow
+(the message ends `[re-mirrored fur_fin, fur_shell]`).
 
-> Why that matters: rebuilding the body's layer stack orphans the shell/fin `JWE3_Mirror_*` groups,
-> because those are *copies* of the body's per-layer nodes. An orphaned group has `node_tree = None`,
-> which has no sockets, which severs the chain. The animal then renders from raw base diffuse and
-> looks like a colour-model bug. If you ever rebuild the body by another route, run **Apply to All
-> Parts** afterwards.
+**File ▸ Import ▸ JWE3 Material Layers (.dinosaurmateriallayers)** does the same for the bare 16 layers, before any variant
+colours them.
+
+Both read the layers from the dinosaur's own folder, so there is no LayerJSON to make.
+
+Up to 1.8.1 the skin of many dinosaurs landed on the hidden airlift straps after a plain `.ms2` import, and the body did not
+change. 1.9.0 always picks the body.
+
+> If you rebuild the body by another route, run **Apply to All Parts** afterwards. Fur shells and fins hold copies of the
+> body's layers, and a severed copy shows the raw base texture.
 
 ### Patterns
 
@@ -171,18 +176,29 @@ the body and feathers are tapped.
 
 ---
 
-## 5. The desktop editor
+## 5. The slider editor, and how it talks to Blender
+
+Blender alone shows variants. The slider editor is a second window for **changing** one. Open it with
+**Edit with Sliders** in Blender's JWE3 panel, or by itself:
 
 ```bat
 python variant_editor.py
 python variant_editor.py "…\pyroraptor_variant_01_00.fgm"
 ```
 
-Needs Python 3.11 + PyQt5. It reads and writes **loose extracted `.fgm` files only** — never an OVL.
-Getting the FGM out and back in stay your own cobra-tools steps.
+It needs Python 3.11 with `py -3.11 -m pip install PyQt5 numpy pillow`. It reads and writes **loose extracted `.fgm` files
+only**, never an OVL. Parameter meanings are in [`SLIDERS.md`](SLIDERS.md).
 
-Editing and saving work with or without Blender; the live preview is optional. Parameter meanings
-are in [`SLIDERS.md`](SLIDERS.md).
+**The link.** The add-on listens on this PC only, and the editor sends it your slider values. That is all that goes across:
+
+| You do | What happens |
+|---|---|
+| Open either one first | They find each other within a few seconds. Closing or restarting Blender is fine too |
+| Import a variant in Blender | The editor opens that file, and its sliders change that model |
+| Open the editor after importing | It loads the variant that is already on the model |
+| Open a file in the editor | Nothing changes in Blender until you press **Build on the model in Blender** |
+| Drag a slider | Only that dinosaur changes, with its fur and fins |
+| Have several Blenders open | Each has its own link. **Edit with Sliders** uses the Blender you pressed it in. An editor started by itself uses the first one opened |
 
 **Saving.** `Ctrl+S` / `Ctrl+Shift+S` act on the active tab. Save As always builds from the file
 you opened, never from the file you are overwriting. Every save goes to a temporary file first, is
@@ -194,9 +210,9 @@ closing the window ask *Save / Discard / Cancel* for each tab with changes; Canc
 fails) stops the whole operation. Undo/redo is per tab; a slider drag is one step.
 
 **Preview target.** The box above the sliders shows the mesh, its species, where the masks and
-LayerJSON come from, and the skin. If the masks you point at belong to another species, Build
+skin layers come from, and the skin. If the masks you point at belong to another species, Build
 refuses and says so, instead of painting the wrong masks. Edits only re-grade the material while
-the object named in the window is the one it was built on; change the object and press Build.
+the object named in the window is the one that has the skin; change the object and press Build.
 
 ---
 
@@ -311,6 +327,7 @@ tested; best result was 3/48, versus chance.
 | Mesh renders **flat 0.5 grey** | a grade node left unnamed, severing the albedo chain |
 | Whole animal **flat purple** | a missing normal map wired as `(0,0,0)` — not a direction |
 | Head **blotchy**, eye/teeth repainted | layer masks disconnected; check `dead_group_nodes(mat, recurse=True)` |
+| Hard, stepped **edges between scale types** in a baked normal map | Blender's own Bake button was used — use **Bake Layer Maps** |
 | Palette looks **flat / no gradient** | unharvested seed — try Seed Override |
 | Pattern seems to **do nothing** | correct, mostly — diff renders instead of eyeballing |
 | Fix **didn't take** | you edited source without rebuild + reinstall + **restart** |

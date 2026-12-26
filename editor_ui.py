@@ -502,6 +502,9 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
     #: "Follow Blender imports" is ticked. variant_editor connects it to its open handler.
     blenderImport = QtCore.pyqtSignal(str, str)
 
+    #: Blender was opened, or found for the first time
+    blenderConnected = QtCore.pyqtSignal()
+
     def __init__(self, bridge=None, model=None, parent=None):
         super().__init__(parent)
         self.bridge = bridge
@@ -527,15 +530,14 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
         self._push_timer.setInterval(PUSH_DEBOUNCE_MS)
         self._push_timer.timeout.connect(self._push_now)
 
-        # Follow Blender's File > Import. Primed with the CURRENT serial so opening the app does not
-        # immediately yank in whatever was imported before it started.
+        # Follow Blender: connect whenever it is there, and load what is imported in it. A window
+        # with nothing open also takes what was imported before it started.
+        self.watch = None                # a preview_bridge.BlenderWatch, from follow_blender()
         self._import_serial = None
         self._poll_timer = QtCore.QTimer(self)
         self._poll_timer.setInterval(POLL_INTERVAL_MS)
         self._poll_timer.timeout.connect(self._poll_blender)
         if bridge is not None:
-            state = self._safe_last_import()
-            self._import_serial = (state or {}).get("serial")
             self._poll_timer.start()
 
         self.refresh_widgets()
@@ -558,6 +560,7 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
         # Manual LayerJSON selection. Lookup matches on the metadata inside the files, but a
         # species whose name in the combo differs from anything on disk cannot be matched at all --
         # this is the way out, and it mirrors the exporter now taking a pasted folder path.
+        menu = menu.addMenu("LayerJSON (advanced)")
         self.act_layerjson_gen = menu.addAction("&Generate LayerJSON from folder...")
         self.act_layerjson_gen.triggered.connect(self.generate_layerjson_dialog)
         self.act_layerjson = menu.addAction("Load &LayerJSON...")
@@ -706,6 +709,8 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
         for t in (self._push_timer, self._poll_timer, getattr(self, "_pattern_push_timer", None)):
             if t is not None:
                 t.stop()
+        if self.watch is not None:
+            self.watch.stop()
         event.accept()
 
     def _restore_variant(self, state):
@@ -735,7 +740,7 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
         # before any texture is loaded, rather than in a line that only appears afterwards.
         self.layerjson_label = QtWidgets.QLabel("-")
         self.layerjson_label.setWordWrap(True)
-        form.addRow("LayerJSON", self.layerjson_label)
+        form.addRow("Skin layers", self.layerjson_label)
 
         # Per-species texture folder. Replaces copying extracted texture sets into the install's
         # `Textures/<Species>` folder, which was lost on every reinstall and could not be shared.
@@ -801,7 +806,9 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
         form.addRow("", self.follow_check)
 
         row = QtWidgets.QHBoxLayout()
-        self.build_button = QtWidgets.QPushButton("Build / assign material")
+        self.build_button = QtWidgets.QPushButton("Build on the model in Blender")
+        self.build_button.setToolTip(
+            "Only needed for a variant you opened here. One imported in Blender is already on its model")
         self.blender_label = QtWidgets.QLabel()
         self.badge_label = QtWidgets.QLabel()
         row.addWidget(self.build_button)
@@ -884,14 +891,14 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
             import json
             import texture_preview as tp
             import jwe3_config
-            from preview_assets import layers_json_for, detect_mask_prefix
+            from preview_assets import detect_mask_prefix
             species = (self.species_combo.currentText() or "").strip()
-            lj = getattr(self, "_layerjson_override", None) or (layers_json_for(species) if species else None)
+            lj = self._layers_json(species)
             if not lj:
-                self._h_status = "slider height (no LayerJSON)"
+                self._h_status = "slider height (no layer list)"
                 return None
-            md = jwe3_config.textures_dir()
-            prefix = detect_mask_prefix(md) if md else None
+            md = self._mask_dir(species) or jwe3_config.textures_dir()
+            prefix = detect_mask_prefix(md, species) if md else None
             if not prefix:
                 self._h_status = "slider height (no blend-weight masks)"
                 return None
@@ -911,6 +918,26 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
             self._h_status = "slider height (%s: %s)" % (type(e).__name__, e)
             return None
 
+    def _layers_json(self, species):
+        """The layers of the open dinosaur: chosen by hand, else made from its own folder, else the library."""
+        override = getattr(self, "_layerjson_override", None)
+        if override or not species:
+            return override
+        import fgm_io
+        import preview_assets as pa
+        sex = fgm_io.species_sex_from_filename(self.current_path or "")[1]
+        folder = os.path.dirname(self.current_path) if self.current_path else None
+        found = pa.layers_file([folder, pa.mask_dir_for(species)], "%s_%s" % (species, sex or ""), sex)
+        return pa.layers_from_file(found, species, sex) if found else pa.layers_json_for(species, sex)
+
+    def _mask_dir(self, species):
+        """The folder with this dinosaur's masks: the open variant's own, else the Textures setting."""
+        import preview_assets as pa
+        folder = os.path.dirname(self.current_path) if self.current_path else None
+        if pa.masks_match_species(pa.detect_mask_prefix(folder, species), species):
+            return folder
+        return pa.mask_dir_for(species)
+
     def _colour_weight_for(self, shape):
         """The layer stack's per-pixel colourWeight for this species, or None if unavailable.
 
@@ -927,25 +954,25 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
         try:
             import json
             import texture_preview as tp
-            from preview_assets import layers_json_for, mask_dir_for, detect_mask_prefix
+            from preview_assets import detect_mask_prefix
             species = (self.species_combo.currentText() or "").strip()
             if not species:
                 self._cw_status = "no species selected - mouth/claw protection OFF"
                 return None
             # An explicit override always wins: it is the escape hatch for a species whose name in
             # the combo does not match anything on disk, which no amount of lookup can fix.
-            lj = getattr(self, "_layerjson_override", None) or layers_json_for(species)
+            lj = self._layers_json(species)
             if not lj:
-                self._cw_status = ("no LayerJSON for %s - mouth/claw protection OFF "
-                                   "(see docs/LAYERJSON.md)" % species)
+                self._cw_status = ("no .dinosaurmateriallayers file for %s next to the .fgm - "
+                                   "mouth/claw protection OFF" % species)
                 return None
-            md = mask_dir_for(species)
+            md = self._mask_dir(species)
             if not md:
                 self._cw_status = "no mask folder for %s - protection OFF" % species
                 return None
             data = json.load(open(lj, encoding="utf-8"))
             layers = data["layers"] if isinstance(data, dict) else data
-            prefix = detect_mask_prefix(md)
+            prefix = detect_mask_prefix(md, species)
             if not prefix:
                 self._cw_status = "no blend-weight masks in %s - protection OFF" % os.path.basename(md)
                 return None
@@ -974,7 +1001,7 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
             return
         bridge = getattr(self, "bridge", None)
         if bridge is None:
-            pt.note.setText("no Blender connection - Preview > Reconnect")
+            pt.note.setText("Blender is not open - this connects by itself once it is")
             return
         try:
             info = bridge.selected()
@@ -1018,7 +1045,7 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
         if pt is None:
             return
         if getattr(self, "bridge", None) is None:
-            pt.note.setText("no Blender connection - Preview > Reconnect")
+            pt.note.setText("Blender is not open - this connects by itself once it is")
             return
         if not pt.is_active():
             pt.note.setText("no pattern loaded - Open .fgm... or From selected first")
@@ -1059,10 +1086,9 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
         if lab is None:
             return
         try:
-            from preview_assets import layers_json_for
             species = (self.species_combo.currentText() or "").strip()
             override = getattr(self, "_layerjson_override", None)
-            lj = override or (layers_json_for(species) if species else None)
+            lj = self._layers_json(species)
         except Exception as e:
             lab.setText("lookup failed (%s)" % type(e).__name__)
             lab.setStyleSheet("color: %s;" % theme.COLOURS["error"])
@@ -1620,6 +1646,10 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
 
     def set_blender_connected(self, connected):
         self.blender_label.setText("Blender: connected" if connected else "Blender: not connected")
+        self.blender_label.setToolTip(
+            "The sliders change the model in Blender" if connected else
+            "Open Blender with the JWE3 Variant Tools add-on enabled. This connects by itself.\n"
+            "Editing and saving work without it.")
         self.blender_label.setStyleSheet(
             "color: %s;" % theme.COLOURS["success" if connected else "error"])
         self.build_button.setEnabled(bool(connected))
@@ -1632,17 +1662,51 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
         except Exception:
             return None
 
+    def follow_blender(self, watch):
+        """Connect by itself, now or whenever Blender is opened, closed or restarted."""
+        self.watch = watch
+        watch.start()
+        self._poll_timer.start()
+
     def _poll_blender(self):
-        """Notice a File > Import in Blender and republish it as `blenderImport`."""
+        """Notice Blender coming and going, and republish a File > Import in it as `blenderImport`."""
+        if self.watch is None:
+            state = self._safe_last_import()
+        else:
+            state = self.watch.state
+            if state is None:
+                return
+            if (state is not False) != (self.bridge is not None):
+                self.bridge = None if state is False else self.watch.bridge
+                self.set_blender_connected(self.bridge is not None)
+                self.statusBar().showMessage(
+                    "Blender connected" if self.bridge is not None else "Blender was closed")
+                if self.bridge is not None:
+                    self.blenderConnected.emit()
+                else:
+                    self.watch.bridge.adopt(None)          # its meshes are gone
         if self.bridge is None or not self.follow_check.isChecked():
             return
-        state = self._safe_last_import()
         if not state or not state.get("path"):
             return
-        if state.get("serial") == self._import_serial:
+        serial = (state.get("session"), state.get("serial"))
+        if serial == self._import_serial:
             return
-        self._import_serial = state.get("serial")
+        first, self._import_serial = self._import_serial is None, serial
+        if first and self.current_path:
+            # Something was opened before Blender was found. Keep it. If it is the skin on the model,
+            # the sliders can go straight there.
+            if os.path.normcase(os.path.abspath(state["path"])) == os.path.normcase(
+                    os.path.abspath(self.current_path)) and not self.object_name_edit.text():
+                self.adopt_object(state.get("object") or "")
+            return
         self.blenderImport.emit(state["path"], state.get("object") or "")
+
+    def adopt_object(self, name):
+        """The mesh `name` already has its skin in Blender, so the sliders work without Build."""
+        self.object_name_edit.setText(name)
+        if name and hasattr(self.bridge, "adopt"):
+            self.bridge.adopt(name)
 
     def _schedule_push(self):
         if self.bridge is None:
@@ -1662,7 +1726,8 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
         built = getattr(self.bridge, "_object", None)
         target = self.object_name_edit.text()
         if built is None:
-            self.statusBar().showMessage("preview not updated: press Build to create the material first")
+            self.statusBar().showMessage(
+                "Blender not updated: import a variant there, or press Build to put this one on the model")
             return
         if target and target != built:
             self.statusBar().showMessage(

@@ -640,6 +640,12 @@ def _slice_path(layer, slot, suffix=""):
     return None
 
 
+def missing_swatches(layers):
+    """The swatches of the used layers whose height or colour texture is in none of the libraries."""
+    return [layer["swatch"] for layer in layers if layer.get("used")
+            and not (_slice_path(layer, "pHeightTexture") and _slice_path(layer, "pDiffuseTexture"))]
+
+
 def _osl_quote(path):
     """Return an OSL string literal for a local texture path."""
     return '"' + os.path.abspath(path).replace("\\", "/").replace('"', '\\"') + '"'
@@ -1562,13 +1568,19 @@ def layer_group(L, mask_path, name, projection_position_scale=DEFAULT_PROJECTION
     m = _mk(g)
     projected = bool(p.get("pUVEnableProjection", [0])[0])
     sources = [gin.outputs["Projection" + name] for name in PLANES] if projected else [gin.outputs["UV"]]
+    # Make this layer wait for the one before it. Cycles 4.5 runs every node that is ready, so without
+    # this the samples of all 16 layers sit in its 255-slot stack at once. A material that does not fit
+    # renders BLACK, with only a console line to say so. `wait` is always 0, and Cycles cannot tell.
+    wait = m("MINIMUM", m("ABSOLUTE", gin.outputs["PrevHeight"]), 0.0)
+    after = lambda socket: m("ADD", socket, wait, kind="ShaderNodeVectorMath")
+    sources = [after(source) for source in sources]
     uvs = [_swatch_uv(g, source, p, not projected, -1000, 500 - 60 * i) for i, source in enumerate(sources)]
     weights = gin.outputs["ProjectionWeights"]
 
     mtex = g.nodes.new("ShaderNodeTexImage")
     mtex.image = _img(mask_path)
     mtex.location = (-1000, 900)
-    g.links.new(gin.outputs["UV"], mtex.inputs["Vector"])
+    g.links.new(after(gin.outputs["UV"]), mtex.inputs["Vector"])
     mask = mtex.outputs["Color"]
 
     # ---- height, two accumulators through one blend factor

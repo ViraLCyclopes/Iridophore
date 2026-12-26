@@ -1,25 +1,61 @@
 # JWE3 Variant Editor
 
-**Get it:** *Code ▸ Download ZIP* (or [Releases](../../releases) → `VariantEditor.zip`) and install
-it in Blender like any add-on · extract it anywhere to also run the desktop editor and the
-harvesting tools.
+**Get it:** green **Code ▸ Download ZIP** button, then install that zip in Blender like any add-on.
+Extract it anywhere if you also want the harvesting tools.
 
 DISCLAIMER: THIS PROJECT WAS MADE WITH THE HELP OF CLAUDE CODE. THIS IS TO GIVE EVERYONE WHO USES THIS A HEADS UP. 
 
+## Start here
+
+**Once:**
+
+1. Install **[cobra-tools](https://github.com/OpenNaja/cobra-tools)** and then **this add-on** in Blender:
+   *Edit ▸ Preferences ▸ Add-ons ▸ ⌄ ▸ Install from Disk…*, pick the zip, tick it. Blender 4.5 LTS and 5.2 are tested.
+2. Extract the game's `SwatchLibrary.ovl` with cobra-tools. In Blender open the **JWE3 Variant Tools** add-on entry and
+   choose that folder as **Swatch Library folder**. These are the scales every dinosaur shares.
+
+**For each dinosaur:**
+
+1. Extract its whole `.ovl` with cobra-tools into one folder.
+2. *File ▸ Import* its `models.ms2` (cobra-tools).
+3. *File ▸ Import ▸ **JWE3 Variant (.fgm)***, and pick a `..._variant_..fgm` from the same folder. Done.
+
+You do not need to select a mesh, type a name or make a LayerJSON. The layers are read from the dinosaur's own folder.
+Use **Rendered** view with **Cycles**. On a weaker PC, or if the model turns pink, tick **Light (colours only)** in the
+import window.
+
 | I want to… | Do this |
 |---|---|
-| Put a variant on a model in Blender | Install `VariantEditor.zip`, then *File ▸ Import ▸ JWE3 Variant (.fgm)* |
-| Tune a variant with live sliders | Extract the repo, `python variant_editor.py` |
-| Point it at my game / scale libraries | `python setup_gui.py` (usually auto-detected) |
-| Capture new palette seeds | `python Harvesting/harvest_gui.py` — guided, with backups and one-click restore |
-| Understand the whole workflow | **[docs/GUIDE.md](docs/GUIDE.md)** — setup, Blender, judging colour, harvesting, troubleshooting |
+| See a variant on a model | *File ▸ Import ▸ JWE3 Variant (.fgm)* |
+| See the bare skin layers, no variant | *File ▸ Import ▸ JWE3 Material Layers (.dinosaurmateriallayers)* |
+| Change a variant with sliders | Press <kbd>N</kbd> in the 3D view ▸ **JWE3** ▸ **Edit with Sliders** |
+| Get finished maps for Substance Painter | **Bake Layer Maps** in the same panel ([guide](docs/NORMAL_BAKING.md)). Blender's own Bake button gives wrong edges |
+| Capture new palette seeds | `python Harvesting/harvest_gui.py`: guided, with backups and one-click restore |
+| Understand the whole workflow | **[docs/GUIDE.md](docs/GUIDE.md)**: setup, Blender, judging colour, harvesting, troubleshooting |
 
-Requires **Blender 4.5 LTS** + **cobra-tools**; the desktop editor also needs **Python 3.11** and
-**PyQt5** (`pip install PyQt5`).
+### If something is wrong
 
+| You see | Do this |
+|---|---|
+| Solid **black** dinosaur | Update the add-on. Versions 1.7.0 and 1.8.0 did this on Blender 4.5 |
+| Solid **pink** dinosaur | Tick **Light (colours only)**, or switch the render engine to Cycles |
+| "skin textures are missing" | Extract the whole `.ovl`. The female T. rex keeps them in a second one, `TyrannosaurusRexJWE.ovl`: extract both into one folder |
+| Smooth skin without scales | The Swatch Library folder is not set, or is incomplete |
 
-A standalone PyQt5 tool for editing a JWE3 dinosaur variant `.fgm` — every colour parameter on a
-slider, with a live Blender preview on the real imported dinosaur model.
+## The slider editor
+
+A separate window for editing a variant `.fgm`: every colour setting on a slider, shown live on the dinosaur in Blender.
+Blender on its own is enough to look at variants. You only need this window to change one.
+
+**Edit with Sliders** in Blender opens it. It is a normal Python program, so it needs **Python 3.11** once:
+
+```
+py -3.11 -m pip install PyQt5 numpy pillow
+```
+
+The two connect by themselves, in any order. The window loads the variant that is on the model, follows the next one you
+import, and its sliders change the model straight away. The label at the top right shows whether Blender is connected.
+With several Blenders open, press **Edit with Sliders** in the one you want.
 
 **The tool never opens an OVL.** It reads and writes *loose extracted* `.fgm` files only. Getting
 the `.fgm` out of an OVL, and putting the edited one back in, stay your own cobra-tools steps.
@@ -29,26 +65,12 @@ the `.fgm` out of an OVL, and putting the edited one back in, stay your own cobr
  (cobra-tools)  variant_editor  (cobra-tools)
 ```
 
-## Quick start
+You can also start it without Blender. Editing and saving work the same:
 
 ```
 python variant_editor.py
-python variant_editor.py "..\Base Game Dinos\Baryonyx\Female\baryonyx_variant_01_00.fgm"
+python variant_editor.py "D:\Extracted\Baryonyx\Female\baryonyx_variant_01_00.fgm"
 ```
-
-Editing and saving work with or without Blender. The preview is optional.
-
-## Two ways to use it
-
-**A. Just look at a variant on your model** — *File ▸ Import ▸ JWE3 Variant (.fgm)* inside Blender.
-Pick a variant `.fgm` and it builds the material onto your imported dinosaur and grades it, in one
-step. No editor, no socket. It finds the right mesh itself (or uses your selection if that object
-belongs to the same species), and switching variants replaces the previous one cleanly.
-On a weaker PC, or if the model turns pink, tick **Light (colours only)** in the import window.
-
-**B. Tune a variant with live sliders** — the standalone `variant_editor.py` app, below.
-
-Both come from the same add-on install, and both build the *real* material.
 
 ## Harvesting palette seeds
 
@@ -66,124 +88,22 @@ Properties ▸ Installed Files ▸ Verify integrity is the fallback.
 Harvests are shareable — export yours, merge someone else's. Pooling captures is much the fastest
 way to finish the remaining seeds.
 
-**They stay in sync.** With the editor open, importing a variant in Blender pulls that variant's
-settings into the editor window (and adopts the mesh it targeted), so you can import in Blender and
-immediately start tuning. Untick **Follow Blender imports** to keep editing undisturbed.
-
 > **Why not cobra-tools' own FGM import?** It creates a **stub** material — `use_nodes = False`,
 > flat 0.8 grey. It does not build the JWE3 layer stack or the palette grade, so it cannot show you
 > a variant's colour. That is what this tool reproduces. Our importer is a separate menu entry; it
 > does not patch or replace anything cobra-tools does.
 
-## Installing the Blender side (once)
+> ⚠️ **Install the zip, not a single `.py` file.** The add-on is a folder and needs all of it.
 
-You need **two** add-ons in Blender: cobra-tools (to import JWE3 models at all) and this tool.
+## Editing a variant, start to finish
 
-### 1. Blender
+1. Follow [Start here](#start-here) until the variant is on your model.
+2. Press **Edit with Sliders** and drag. The model follows within about a second.
+3. **Save** (`Ctrl+S`) or **Save As** (`Ctrl+Shift+S`). This saves the tab you are looking at.
+4. Put the `.fgm` back into the OVL with cobra-tools.
 
-**Blender 4.5 LTS** — <https://www.blender.org/download/lts/>. Anything 4.2+ should work; 4.5 LTS is
-what this is developed and tested against.
-
-### 2. cobra-tools — the JWE3 model importer
-
-This is the community toolset that reads `.ovl`, `.ms2` and `.fgm`. Our add-on uses it to read
-variant files, and you need it to get a dinosaur into Blender in the first place.
-
-1. Download it from <https://github.com/OpenNaja/cobra-tools> (green **Code ▸ Download ZIP**, or a
-   release zip).
-2. Blender ▸ **Edit ▸ Preferences ▸ Add-ons** ▸ the **⌄** dropdown (top right) ▸ **Install from
-   Disk…** ▸ pick the zip.
-3. Tick it in the list to enable it.
-
-You do **not** need to tell our tool where cobra-tools is — it finds the installed add-on itself.
-
-### 3. JWE3 Variant Tools — this tool
-
-Either zip works — same as how you install cobra-tools:
-
-- **Code ▸ Download ZIP** from the repo (the whole master/main branch), or
-- **`VariantEditor.zip`** from the [Releases page](../../releases) — smaller, code and data only.
-
-Then in Blender:
-
-1. **Edit ▸ Preferences ▸ Add-ons ▸ ⌄ ▸ Install from Disk…**
-2. Pick the zip.
-3. Tick **JWE3 Variant Tools** (category *Import-Export*) to enable it.
-
-The repo zip unpacks as `Jurassic-World-Evolution-3-Variant-Tools-main`; that is fine, Blender
-loads add-on folders by name and hyphens are not a problem (`cobra-tools-master` installs the same
-way).
-
-> ⚠️ **Do not install a single `.py` file.** The add-on is a *folder*: it needs its siblings, its
-> `vendor/` modules and its `data/`. A one-file install fails on the first import.
-
-The console prints:
-
-```
-JWE3 Variant Tools: listening on 127.0.0.1:8990
-JWE3 Variant Tools: File > Import > JWE3 Variant (.fgm)
-```
-
-> **After installing, set the folder.** Installing *copies* the single `.py` into Blender's add-ons
-> folder, where it can no longer see `preview_assets.py` beside it or the research modules further
-> out — those can't be bundled, they *are* the live research folder. Expand the add-on entry and set
-> **Variant Research folder** to `…\Dinosaur Files\Variant Research`. The panel then shows
-> *Modules found: OK*, and the console warns at startup if it's wrong.
->
-> Running the file from Blender's *Scripting* tab instead needs no configuration.
-
-### 4. Check it works
-
-*File ▸ Import* should list **JWE3 Variant (.fgm)**. Import a dinosaur `.ms2` with cobra-tools,
-then import a variant `.fgm` onto it — see [Two ways to use it](#two-ways-to-use-it) above.
-
-## The full workflow
-
-**1. Extract the variant FGM** from the species OVL with your normal cobra-tools workflow, e.g.
-
-```
-python ..\..\..\..\..\cobra-tools-master\ovl_tool_cmd.py extract <Species_Female.ovl> -o <dir>
-```
-
-and find `<species>[_<sex>]_variant_<NN>_<NN>.fgm` in the output.
-
-**2. Import the dinosaur into Blender** with cobra-tools' Blender plugin — the `.ms2` mesh (e.g.
-`Spino Female\models.ms2`) plus its FGM. You need a real mesh object with correct UVs; the preview
-material is built **onto that object**, not onto synthetic geometry. Note the object's name in the
-Outliner (often `models`).
-
-**3. Install the add-on — it is called `JWE3 Variant Tools`** (category *Import-Export*).
-
-*Edit ▸ Preferences ▸ Add-ons ▸* the **v** dropdown top-right *▸ Install from Disk…*, pick
-`blender_listener.py` from this folder, and tick **JWE3 Variant Tools**. The console prints
-`JWE3 Variant Tools: listening on 127.0.0.1:8990`.
-
-> **Installing copies the file.** It then no longer sits next to `preview_assets.py`, and the
-> research modules (`blender_layer_nodes.py`, …) are further away still — those cannot be bundled,
-> they *are* the live research folder. So after installing, expand the add-on and set
-> **Variant Research folder** to `…\Dinosaur Files\Variant Research`. The panel shows
-> *Modules found: OK* once it is right, and the console warns at startup if it isn't.
-> Running the file from the Scripting tab needs no configuration.
-
-*(For iteration instead of installing: Scripting tab ▸ open `blender_listener.py` ▸ Run Script ▸
-call `register()` once in the Python console.)*
-
-**4. Run the editor** — `python variant_editor.py`. The indicator top-right reads
-**Blender: connected** in green. If it is red, enable the add-on and use *Preview ▸ Reconnect to
-Blender*; no need to restart.
-
-**5. Open your extracted `.fgm`** (*File ▸ Open*). The species is inferred from the filename and
-selected in the dropdown.
-
-**6. Type the imported mesh object's name** into **Blender object**, then press
-**Build / assign material**. The layer material is built from that species' masks and assigned onto
-your imported dino.
-
-**7. Drag sliders.** Every edit re-grades the material in the viewport within about a second
-(pushes are debounced ~100 ms, so a drag sends one update, not a hundred).
-
-**8. Save** (*File ▸ Save* / *Save As*, `Ctrl+S` / `Ctrl+Shift+S`), then inject the `.fgm` back
-into the OVL yourself. Save acts on the **tab you are looking at** (Variant, Pattern or Material FGMs).
+To put a variant that you opened in the window onto the model, press **Build on the model in Blender**.
+Untick **Follow Blender imports** to keep the window on one file while you import others.
 
 How saving behaves:
 
@@ -272,7 +192,7 @@ calling a preview game-accurate.
 
 The **Preview target** box shows what the next Build will use: the Blender object and the species
 it resolved (and whether that came from the mesh name or the Species box), where the **masks** come
-from, the **LayerJSON**, and the cosmetic **Skin**. A texture folder is only used for the species
+from, the **Skin layers**, and the cosmetic **Skin**. A texture folder is only used for the species
 whose masks it holds, and a skin is never applied to a different species — it is cleared, with a
 message, and **Clear skin** removes it by hand.
 
@@ -313,47 +233,24 @@ diffuse saturation/contrast, and global colouring weight are mapped. Shader IR c
 that projection `0` uses mesh UVs while `1` enters a three-axis position/normal projection
 path. The Blender preview follows both.
 
-## What to extract for a species
+## What a dinosaur's folder needs
 
-Extract a species into **one folder** and import from there. The folder needs all of this:
+Extract the whole `.ovl` into **one folder** and all of this is there:
 
 | file(s) | what it is |
 |---|---|
 | `models.ms2` | the mesh you import into Blender |
-| `<species>[_<sex>]_variant_NN_NN.fgm` | the variants — the colours you edit |
-| `<species>[_<sex>]_layer_NN.fgm` | the 16 per-layer materials |
-| **`*.dinosaurmateriallayers`** | **the layer definition — easy to miss, and nothing works without it** |
-| `*.playered_blendweights_[NN]_*.png` | the layer masks |
-| `*.pbase*texture*.png` | base diffuse / normal / AO |
+| `<species>[_<sex>]_variant_NN_NN.fgm` | the variants: the colours you edit |
+| `*.dinosaurmateriallayers` | which scales and settings each of the 16 skin layers uses |
+| `<species>[_<sex>]_layer_NN.fgm` | the settings of those layers |
+| `*.playered_blendweights_[NN]_*.png` | where each layer goes on the body |
+| `*.pbase*texture*.png` | base colour, normal and AO |
 
-> ⚠️ **`.dinosaurmateriallayers` must be in the folder alongside the `.fgm` files.** It is what says
-> which swatch and settings each of the 16 layers uses. Without it the layer definition cannot be
-> built and the import fails — the error surfaces as a `StopIteration`, or
-> `could not build a LayerJSON for <Species>`, which does not obviously point at a missing file.
+If something is missing, the import says which file and where to get it.
 
-Everything else resolves automatically once those are together in one folder.
-
-## Preview assets — where the textures come from
-
-Same rule cobra-tools itself uses (`create_material(reporter, in_dir, matname)` reads the `.fgm` and
-lists the `.png` files out of the one folder the model came from). Masks are looked for in this
-order:
-
-1. **The folder the mesh's own textures were imported from** — read off the images already on the
-   object. This is the right answer even for a cross-species preview, since it follows the *model*.
-2. **The folder the `.fgm` was imported from** — a species you extracted yourself has its
-   `models.ms2`, masks and FGMs together in one folder. Skipped when the `.fgm` is a different
-   species than the model.
-3. `../Textures/<Species>/` as a fallback. Abbreviated folder names work (`Psittaco` →
-   Psittacosaurus, `Loki` → Lokiceratops).
-
-The **mask prefix is detected from the files**, never built from the species name — Baryonyx's masks
-are `baryonyx.playered_blendweights_[00]_R.png` but Psittacosaurus's are
-`psittacosaurus_female.playered_...`, so any name-derived guess is wrong half the time.
-
-The layer definition is `../LayerJSON/<Species>_<Sex>.json`. If it's missing it is **generated
-automatically** on first use (equivalent to `python ../export_layers.py <Species>`), so a species
-you have merely extracted becomes previewable with no setup step.
+**Where things are looked for.** Textures come from the folder the model was imported from, then the `.fgm`'s folder, then
+the Textures setting. The skin layers come from the dinosaur's own `.dinosaurmateriallayers`. Only without one is a
+ready-made LayerJSON used, and after that the installed game. See [docs/LAYERJSON.md](docs/LAYERJSON.md).
 
 Editing and saving work for **any** species — only the preview needs these.
 
@@ -376,7 +273,7 @@ Each import stamps the material so you can tell what you're looking at:
 | `variant_model.py` | the plain-data variant model |
 | `fgm_io.py` | loose `.fgm` load/save via cobra-tools `FgmHeader` |
 | `preview_bridge.py` | socket client + model → palette-block conversion |
-| `blender_listener.py` | **the Blender add-on** — install this one in Blender (socket server + the File ▸ Import entry) |
+| `blender_listener.py` | the Blender side: the import entries, the panel and the link to the slider editor |
 | `light_maps.py` | light mode: bakes and reuses the small layer map that shows skins without the full layers |
 | `preview_assets.py` | where a species' masks/LayerJSON live; shared by the app and the add-on (imports neither PyQt5 nor bpy) |
 | `palette_preview.py` | predicts a variant's colours in pure Python — drives the live Palette strip, no Blender |
@@ -402,5 +299,5 @@ Each prints `selftest ok` (`fgm_probe.py` prints `probe ok`). `blender_listener.
 selftest — it needs a running Blender; `python blender_listener.py` only confirms it imports
 cleanly outside Blender, and its docstring documents the manual test.
 
-The socket path and the Blender side are **not** covered by any selftest. They are covered by the
-manual smoke test in steps 2–7 above.
+`python -m unittest test_preview` covers the import rules and the editor following Blender. The Blender side itself is
+checked by the scripts in `diagnostics/`, which run inside Blender.
