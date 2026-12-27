@@ -670,11 +670,9 @@ def _unsplice_grade(mat, node_name):
 
 
 def _gradient_word(block):
-    """measured / reconstructed / missing / invalid / conflict, from the editor's block.
+    """calculated / measured / off, from the editor's block (see coeff_store.lookup).
 
-    `coeffStatus` comes from coeff_store.lookup; older editors send only `coeffExact`, whose False
-    meant anything from "rebuilt from another complexity" to "nothing known", so it maps to the
-    non-committal "approximate" rather than claiming the gradient is flat.
+    Older editors send other words, or only `coeffExact`; those get the non-committal "approximate".
     """
     status = block.get("coeffStatus")
     if status:
@@ -683,13 +681,11 @@ def _gradient_word(block):
 
 
 def _gradient_suffix(block):
-    """Node-label suffix: empty for a measured gradient, otherwise what the preview is showing."""
+    """Node-label suffix: empty when the gradient is the game's, otherwise what is shown."""
     return {
         "measured": "",
-        "reconstructed": "   (gradient reconstructed from cx%s)" % block.get("coeffSourceComplexity"),
-        "missing": "   (NO COEFFS - base grade only)",
-        "invalid": "   (coefficient rows invalid - base grade only)",
-        "conflict": "   (DISPUTED coefficients - see harvest report)",
+        "calculated": "",
+        "off": "   (seed 0: no gradient)",
     }.get(_gradient_word(block), "   (gradient approximate)")
 
 
@@ -1902,10 +1898,8 @@ def _register_ui():
         name="Variant", items=_variant_items, description="Cosmetic slot to apply")
     bpy.types.Scene.jwe3_seed_override = bpy.props.StringProperty(
         name="Seed", default="",
-        description="Optional. Substitute this seed for the FGM's own. An unharvested seed has no "
-                    "coefficients and grades FLAT, which looks identical to ungraded -- "
-                    "substituting a harvested one makes the palette visible. NOT what the game "
-                    "renders; both seeds are recorded on the material")
+        description="Optional. Use this seed instead of the FGM's own, to try another palette. "
+                    "NOT what the game renders; both seeds are recorded on the material")
     bpy.types.Scene.jwe3_last_report = bpy.props.StringProperty(name="Last result", default="")
 
     class JWE3_OT_apply_variant_all(bpy.types.Operator):

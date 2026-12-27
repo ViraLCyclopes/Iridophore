@@ -1,4 +1,4 @@
-"""Regressions for coefficient validation, selection, quarantine visibility and writer locking.
+"""Regressions for the seed formula, coefficient validation, quarantine and writer locking.
 
 Hermetic: the bundled and user tables are scratch files; nothing touches the real tables.
 
@@ -17,6 +17,7 @@ from unittest import mock
 
 import coeff_store as cs
 import coeff_table as ct
+import seed_gradient
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -24,6 +25,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 def row(seed, cx=1, off=200, freq=(51, 102, 51)):
     return {"seed": seed, "complexity": cx, "gradOffset": [off] * 3, "gradAmplitude": [150] * 3,
             "gradFreq": list(freq), "gradPhase": [100] * 3}
+
+
+def true_row(seed, cx=1):
+    """A capture row holding what the game really uses for this seed."""
+    return dict(seed_gradient.gradient(seed, cx), seed=seed, complexity=cx)
 
 
 class Store(unittest.TestCase):
@@ -80,56 +86,57 @@ class ValidationTest(Store):
         self.write(self.user, {"11_1": dict(row(11), gradFreq=None), "12_1": row(12)})
         self.assertEqual(set(cs.rows()), {"12_1"})
         self.assertIn("user:11_1", cs.problems()["invalid"])
-        self.assertEqual(cs.lookup(11, 1)["status"], cs.INVALID)
-        self.assertEqual(cs.lookup(12, 1)["status"], cs.MEASURED)
+        self.assertEqual(cs.lookup(11, 1)["row"], seed_gradient.gradient(11, 1))
 
 
-class SelectionTest(Store):
-    def test_seed_196_rebuild_uses_the_informative_row_in_any_json_order(self):
-        cx0, cx1 = row(196, 0, freq=(51, 51, 51)), row(196, 1, freq=(51, 102, 102))
-        for order in ({"196_0": cx0, "196_1": cx1}, {"196_1": cx1, "196_0": cx0}):
-            self.write(self.bundled, order)
-            got = cs.lookup(196, 2)
-            self.assertEqual(got["status"], cs.RECONSTRUCTED)
-            self.assertEqual(got["source_complexity"], 1)
-            self.assertEqual(got["row"]["gradFreq"], [51, 153, 153])
-            self.assertIsNone(got["uncertain"])
-            self.assertEqual(cs.coefficients_for(196, 2), (got["row"], False))
+class FormulaTest(Store):
+    def test_formula_reproduces_the_shipped_captures(self):
+        table = ct.read_table(os.path.join(HERE, "data", "gradient_coefficients.json"))
+        differ = {k for k, r in table.items()
+                  if ct.signature(r) != ct.signature(true_row(r["seed"], r["complexity"]))}
+        self.assertEqual(differ, {"30_5"}, "30_5 is the known misidentified capture")
+        self.assertGreater(len(table), 140)
 
-    def test_complexity_zero_only_reports_uncertainty(self):
-        self.write(self.bundled, {"40_0": row(40, 0, freq=(51, 51, 51))})
-        got = cs.lookup(40, 3)
-        self.assertEqual(got["status"], cs.RECONSTRUCTED)
-        self.assertIn("cannot show which frequency channels", got["uncertain"])
-        self.assertIsNone(cs.lookup(40, 0)["uncertain"])
+    def test_every_seed_has_a_gradient_without_any_capture(self):
+        for seed in range(1, cs.TOTAL_SEEDS):
+            for cx in range(11):
+                got = cs.lookup(seed, cx)
+                self.assertEqual(got["status"], cs.CALCULATED)
+                self.assertGreaterEqual(min(got["row"]["gradAmplitude"]), 128, (seed, cx))
+                self.assertIsNone(got["note"])
 
-    def test_bundled_seed_196_matches_reviewer_expectation(self):
-        with mock.patch.object(cs, "BUNDLED", os.path.join(HERE, "data", "gradient_coefficients.json")):
-            cs.rows(force=True)
-            got = cs.lookup(196, 2)
-        self.assertEqual(got["row"]["gradFreq"], [51, 153, 153])
+    def test_seed_zero_is_off_not_unknown(self):
+        self.assertEqual(cs.lookup(0, 3)["status"], cs.OFF)
+
+    def test_an_agreeing_capture_counts_as_measured(self):
+        self.write(self.user, {"29_1": true_row(29)})
+        self.assertEqual(cs.lookup(29, 1)["status"], cs.MEASURED)
+        self.assertEqual(cs.lookup(29, 2)["status"], cs.CALCULATED)
+
+    def test_a_contradicting_capture_never_changes_the_colours_but_is_mentioned(self):
+        self.write(self.user, {"29_1": row(29)})
+        got = cs.lookup(29, 1)
+        self.assertEqual(got["status"], cs.CALCULATED)
+        self.assertEqual(got["row"], seed_gradient.gradient(29, 1))
+        self.assertIn("capture", got["note"])
 
 
-class ConflictVisibilityTest(Store):
-    def test_quarantined_incumbent_is_never_reported_measured(self):
+class ConflictTest(Store):
+    def test_quarantine_keeps_the_incumbent_row(self):
         self.write(self.user, {"29_1": row(29)})
         found, conflicts, _ = ct.commit(self.user, {}, {"29_1": [row(29, off=201)]})
         self.assertIn("29", conflicts)
         self.assertEqual(found["29_1"], row(29), "the incumbent must be preserved")
         cs.rows(force=True)
-        got = cs.lookup(29, 1)
-        self.assertEqual(got["status"], cs.CONFLICT)
-        self.assertTrue(got["conflict"])
-        self.assertEqual(cs.coefficients_for(29, 1)[1], False)
+        self.assertIn(29, cs.conflicts())
         self.assertNotIn(29, cs.harvested_seeds(1, exact_only=True))
-        self.assertEqual(cs.lookup(29, 2)["status"], cs.CONFLICT)
 
     def test_import_contradicting_a_held_row_is_quarantined_not_overwritten(self):
         cs.merge({"30_1": row(30)}, dest=self.user)
         res = cs.merge({"30_1": row(30, off=250)}, dest=self.user)
         self.assertEqual(res.conflicts, [30])
         self.assertEqual(ct.read_table(self.user)["30_1"], row(30))
-        self.assertEqual(cs.lookup(30, 1)["status"], cs.CONFLICT)
+        self.assertIn(30, cs.conflicts())
 
 
 class LockTest(Store):

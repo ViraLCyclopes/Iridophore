@@ -79,7 +79,7 @@ the Variant Tools do; they colour a model that is already in the scene.
 |---|---|
 | Species Dir | the extracted species folder, e.g. `…\Pyroraptor\Female` |
 | Variant Index | cosmetic slot, `0` = variant 00 |
-| Seed Override | optional; substitute a harvested seed (see below) |
+| Seed Override | optional; try another seed (see below) |
 | **Apply to All Parts** | runs `variant_parts.apply_variant_all` |
 
 **Point Species Dir at the folder holding the `*_variantset_01.dinosaurmaterialvariants` manifest.**
@@ -134,15 +134,11 @@ change. 1.9.0 always picks the body.
 **Do not judge a pattern by eye.** Most of a species' body maps to zero pattern opacity by design,
 so a *correct* pattern changes very little at a glance. Diff two renders instead.
 
-### Seeds that have no coefficients
+### Trying another seed
 
-An unharvested seed has no measured gradient and grades **flat** — which looks exactly like a wiring
-fault. Use **Seed Override** to substitute a harvested seed at the same complexity and confirm the
-palette is alive.
-
-A substituted material is **not** what the game renders. Both seeds are recorded (`jwe3_seed` = what
-was drawn, `jwe3_fgm_seed` = what the file says) so a substituted preview can never be mistaken for
-a faithful one. Undo it before comparing to the game.
+**Seed Override** grades with a seed of your choice instead of the file's own. A substituted material is **not** what the game
+renders. Both seeds are recorded (`jwe3_seed` = what was drawn, `jwe3_fgm_seed` = what the file says). Undo it before
+comparing to the game.
 
 ---
 
@@ -217,6 +213,9 @@ the object named in the window is the one that has the skin; change the object a
 ---
 
 ## 6. Harvesting palette seeds
+
+> **Not needed any more.** Since 1.10.0 every seed is calculated with the game's own formula
+> (`vendor/seed_gradient.py`). A capture only checks that formula, for example after a game update.
 
 **Harvesting rewrites game OVLs.** A dinosaur OVL is a *family* — the `.ovl`, a hashed `.aux` and its
 `.ovs.*` streams — and an install treats it as one: every file is hashed and backed up, the edits
@@ -295,27 +294,6 @@ older versions, which saved only the `.ovl`. For those it states that the `.aux`
 cannot be restored, and it **skips** any file modified well after that sweep ran — that is a game
 update, and copying the old backup over it would downgrade the file. Verify with Steam afterwards.
 
-### You need seeds, not (seed, complexity) pairs
-
-`gradFreq` is **solved analytically** and needs no harvesting:
-
-```
-gradFreq[ch] = 51                                         if mask[ch] == 0
-             = min(511, round(511 * (complexity + 1)/10)) if mask[ch] == 1
-```
-
-`mask` is a 3-bit **seed-only** value, constant across complexity. Verified against every harvested
-row: 0 of 438 values off-model, 0 mask conflicts across the 25 seeds held at multiple complexities.
-(`511/10 = 51.1` is the same constant as the gradient's `T_DIVISOR`. Beware `51*(c+1)` — it agrees up
-to complexity 3 then drifts one low: 255 vs **256**, 306 vs **307**, 459 vs **460**.)
-
-`gradOffset` / `gradAmplitude` / `gradPhase` are seed-only too. So **one capture of a seed at any
-complexity ≥ 1 gives you everything about that seed.** Sweep at complexity ≥ 1 — at complexity 0 both
-branches equal 51 and the mask is unreadable.
-
-Do **not** try to derive offset/amplitude/phase from the seed. ~10k hash/PRNG combinations were
-tested; best result was 3/48, versus chance.
-
 ---
 
 ## 7. When something looks wrong
@@ -328,7 +306,7 @@ tested; best result was 3/48, versus chance.
 | Whole animal **flat purple** | a missing normal map wired as `(0,0,0)` — not a direction |
 | Head **blotchy**, eye/teeth repainted | layer masks disconnected; check `dead_group_nodes(mat, recurse=True)` |
 | Hard, stepped **edges between scale types** in a baked normal map | Blender's own Bake button was used — use **Bake Layer Maps** |
-| Palette looks **flat / no gradient** | unharvested seed — try Seed Override |
+| Palette looks **flat / no gradient** | the file uses seed 0, or its palette strength is 0. The game shows none either |
 | Pattern seems to **do nothing** | correct, mostly — diff renders instead of eyeballing |
 | Fix **didn't take** | you edited source without rebuild + reinstall + **restart** |
 | Everything looks **too dark/bright** | beauty render, not flat albedo; or PNG read as linear |

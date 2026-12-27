@@ -318,11 +318,7 @@ def apply_variant_all(species_dir, index, objects=None, lod=0, species=None, see
     """Grade every discovered part from its own variant FGM for cosmetic slot `index`.
 
     `seed_override` substitutes a seed for the FGM's own -- an int for every part, or {part: seed}
-    for one. It exists because an unharvested seed has no coefficients and grades FLAT, so a part
-    can render identically to ungraded and look like a wiring fault. Pyroraptor's feathers are the
-    worst case: 11 of 12 slots name seed 191, which is unharvested, so NO feather variant shows a
-    gradient. Substituting a seed from `coeff_store.harvested_seeds` -- ideally an exact one at the
-    same complexity -- makes the palette visible without touching the shipped assets.
+    for one -- to try another palette without touching the shipped assets.
 
     A substituted material is NOT what the game renders. Both seeds are recorded, on the report and
     on the material (`jwe3_seed` is what was drawn, `jwe3_fgm_seed` what the file says), so a

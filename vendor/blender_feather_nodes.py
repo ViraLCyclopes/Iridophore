@@ -581,11 +581,11 @@ def apply_feather_grade(mat, block, gradient=False):
     pg.name = f"{GRADE_PREFIX}_feathers"
     pg.width = 240
     # the two reasons the gradient can be absent are NOT the same and must not read the same:
-    # "no gradient" is by design on feathers, "NO COEFFS" means this seed was never harvested.
+    # "hue grade only" is by design on feathers, seed 0 has no gradient anywhere.
     if block.get("gradientEnabled", True):
         why = ""
     elif gradient:
-        why = "  (NO COEFFS - base grade only)"
+        why = "  (seed 0: no gradient)"
     else:
         why = "  (hue grade only - feathers have no palette height)"
     pg.label = (f"{block['species']} feathers v{block['variant']:02d} "

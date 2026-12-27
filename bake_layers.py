@@ -238,7 +238,7 @@ def colour_sockets(mat, folder, skin, pattern):
         block = model_to_block(load_fgm(str(skin)), species=folder.name)
         grade = blender_palette_nodes.apply_to(mat, block)
         variant_parts._wire_fur_mask(grade, str(folder))
-        note = skin.stem + ('' if block['gradientEnabled'] else ' (palette not measured)')
+        note = skin.stem
     if pattern:
         import blender_listener
         import blender_pattern_nodes

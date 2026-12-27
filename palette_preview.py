@@ -12,8 +12,7 @@ this variant pushing", not "this is my dinosaur". Two consequences worth remembe
 
   * the ramp is honest about the grade (brightness/saturation/hue/strength) -- those act on any
     albedo the same way;
-  * for a seed with no harvested coefficients the gradient is flat, so the ramp collapses to one
-    colour. That is the truth about the preview, not a bug (in game the gradient is still there).
+  * seed 0 has no gradient, in the game too, so its ramp is one colour.
 
 The pipeline, in the order the node graph applies it:
 
@@ -86,7 +85,7 @@ def palette_period(block):
 
 
 def gradient_at_ts(block, ts):
-    """The cosine palette at palette-parameter `ts`, or None if the seed has no coefficients."""
+    """The cosine palette at palette-parameter `ts`, or None when the gradient is off."""
     if not block.get("gradientEnabled"):
         return None
     out = []
@@ -98,7 +97,7 @@ def gradient_at_ts(block, ts):
 
 
 def gradient_colour(block, height):
-    """The cosine palette at one height-map value, or None when there are no coefficients."""
+    """The cosine palette at one height-map value, or None when the gradient is off."""
     if not block.get("gradientEnabled"):
         return None
     return gradient_at_ts(block, ts_for_height(block, height))
@@ -157,7 +156,7 @@ def ramp(block, steps=64, encode=True, **kw):
 
 
 def is_flat(block):
-    """True when the ramp carries no gradient (unharvested seed) -- the UI says so explicitly."""
+    """True when the ramp carries no gradient (seed 0) -- the UI says so explicitly."""
     return not block.get("gradientEnabled")
 
 
@@ -181,20 +180,20 @@ def selftest():
         return
     from variant_model import VariantModel
 
-    # a harvested seed -> a real, varying ramp
+    # a real, varying ramp
     m = VariantModel.template(); m.seed = 9; m.complexity = 10
     blk = model_to_block(m)
     r = ramp(blk, steps=32)
     assert len(r) == 32 and all(len(c) == 3 for c in r)
     assert all(0 <= v <= 255 for c in r for v in c), "colours must be 8-bit clamped"
-    assert len(set(r)) > 1, "a harvested seed must produce a VARYING ramp"
+    assert len(set(r)) > 1, "a seed must produce a VARYING ramp"
     assert not is_flat(blk)
 
-    # an unharvested seed -> flat, and honestly reported as such
-    m2 = VariantModel.template(); m2.seed = 999
+    # seed 0 -> no gradient, and reported as such
+    m2 = VariantModel.template(); m2.seed = 0
     blk2 = model_to_block(m2)
     r2 = ramp(blk2, steps=16)
-    assert len(set(r2)) == 1, "no coefficients means one flat colour"
+    assert len(set(r2)) == 1, "no gradient means one flat colour"
     assert is_flat(blk2)
 
     # identity hue rotation must leave a neutral albedo neutral-ish, and brightness must brighten

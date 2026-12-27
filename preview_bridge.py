@@ -5,10 +5,8 @@ Two responsibilities:
 1. `model_to_block(model)` -- turn a VariantModel (the user's edited values) into the palette
    *block* dict that `blender_palette_nodes.apply_to` consumes. This is a pure function and is what
    the selftest covers. It mirrors the keys `export_palette.block` produces, but sourced from the
-   model instead of a shipped variant. The gradient coefficients come from the harvested table via
-   `export_palette.coefficients_for(seed, complexity)`; if the seed is not harvested the block is
-   flagged not-exact and gets a flat gradient (amplitude 0), so the preview shows the grade with a
-   neutral gradient rather than inventing one. In-game colour is always correct regardless.
+   model instead of a shipped variant. The gradient comes from `coeff_store.lookup`, which has the
+   game's own seed formula.
 
 2. `PreviewBridge` -- a socket client to the Blender listener add-on (Task 4) on 127.0.0.1:8990,
    using the same 4-byte big-endian length prefix + UTF-8 JSON framing, one request per connection.
@@ -31,17 +29,13 @@ for _p in (HERE, PARENT):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import coeff_store as ep            # noqa: E402  the LAYERED table (bundled + the user's own
-                                    # captures), so a fresh harvest shows up without a restart.
-                                    # Same coefficients_for contract as export_palette.
+import coeff_store                  # noqa: E402
 import material_block as mb          # noqa: E402  (hue_matrix_from_rotation)
 from variant_model import VariantModel  # noqa: E402
 
 HOST = "127.0.0.1"
 # Blender's own port, passed on by its Edit with Sliders button. 8990 is the first Blender opened.
 PORT = int(os.environ.get("JWE3_BRIDGE_PORT") or 8990)
-FLAT_GRAD = dict(gradOffset=[255, 255, 255], gradAmplitude=[0, 0, 0],
-                 gradFreq=[0, 0, 0], gradPhase=[0, 0, 0])
 
 
 def layer_settings(model):
@@ -57,17 +51,13 @@ def layer_settings(model):
 def model_to_block(model, species="Preview", sex=None, variant=0):
     """Assemble the palette block `blender_palette_nodes.apply_to` expects, from a VariantModel.
 
-    Same key set as `export_palette.block`. The gradient is taken from `coefficients_for`; a
-    non-harvested seed yields a flat gradient and coeffExact False; coeffStatus says which case.
+    Same key set as `export_palette.block`. `gradientEnabled` is False for seed 0 only, as in the
+    game; coeffStatus says how the gradient is known.
 
     `keyType` is forced True. `u_globalKeyType` is a real FGM attribute and it VARIES, but it does
     not predict the render -- see the comment on the field below.
     """
-    found = ep.lookup(int(model.seed), int(model.complexity))
-    row, exact = found["row"], found["status"] == ep.MEASURED
-    grad = (dict(gradOffset=row["gradOffset"], gradAmplitude=row["gradAmplitude"],
-                 gradFreq=row["gradFreq"], gradPhase=row["gradPhase"])
-            if row is not None else dict(FLAT_GRAD))
+    found = coeff_store.lookup(model.seed, model.complexity)
     return {
         "species": species, "sex": sex, "variant": variant,
         "seed": int(model.seed), "complexity": int(model.complexity),
@@ -114,16 +104,10 @@ def model_to_block(model, species="Preview", sex=None, variant=0):
         # v04 1.8/0.297/0.15). That claim came from comparing the layer arrays alone.
         "furTint": [float(c) for c in getattr(model, "furTint", (1.0, 1.0, 1.0))],
         "layerSettings": layer_settings(model),
-        "gradientEnabled": row is not None,
-        "coeffExact": bool(exact),
-        # measured / reconstructed / missing / invalid / conflict -- see coeff_store.lookup. The
-        # Blender side labels from this, so a reconstructed gradient is never called "flat" and a
-        # quarantined one never "exact".
+        "gradientEnabled": found["status"] != coeff_store.OFF,
+        # calculated / measured / off -- see coeff_store.lookup. The Blender side labels from this.
         "coeffStatus": found["status"],
-        "coeffSourceComplexity": found["source_complexity"],
-        "coeffNote": found["uncertain"],
-        "coeffSource": row.get("from") if row is not None else None,
-        **grad,
+        **found["row"],
     }
 
 
@@ -278,15 +262,9 @@ class PreviewBridge:
         return list(r.get("objects") or []) if r and r.get("ok") else []
 
     @staticmethod
-    def gradient_exact(seed, complexity):
-        """True only for an undisputed measurement at exactly this seed and complexity."""
-        _row, exact = ep.coefficients_for(int(seed), int(complexity))
-        return bool(exact)
-
-    @staticmethod
     def gradient_status(seed, complexity):
-        """The full `coeff_store.lookup` result: status, source complexity and uncertainty."""
-        return ep.lookup(int(seed), int(complexity))
+        """The full `coeff_store.lookup` result: status, gradient numbers and note."""
+        return coeff_store.lookup(seed, complexity)
 
 
 class BlenderWatch(threading.Thread):
@@ -325,7 +303,7 @@ def selftest():
     blk = model_to_block(m)
     need = {"keyColour", "keyThreshold", "keyTolerance", "keyType", "brightnessBase",
             "saturationPalette", "hueMatrixBase", "instancePaletteScale", "paletteStrength",
-            "gradOffset", "gradAmplitude", "gradFreq", "gradPhase", "gradientEnabled", "coeffExact"}
+            "gradOffset", "gradAmplitude", "gradFreq", "gradPhase", "gradientEnabled", "coeffStatus"}
     assert need <= set(blk), sorted(need - set(blk))
     # The GPU bit is the COMPLEMENT of u_globalKeyType, measured against the game's GBuffer albedo
     # on v00/v02/v09 -- see the comment in model_to_block. v02 (FGM 1) and v09 (FGM 0) need
@@ -340,20 +318,16 @@ def selftest():
     m1.keyType = 0
     assert VariantModel.from_dict(m1.to_dict()).keyType == 0
     assert abs(sum(blk["hueMatrixBase"]) - 511) <= 2, blk["hueMatrixBase"]   # circulant invariant
-    # seed 9 cx 10 is harvested -> real gradient, exact
-    assert blk["gradientEnabled"] and blk["coeffExact"], blk
-    assert blk["gradAmplitude"] != [0, 0, 0], "harvested seed should have a real gradient"
-    # an unharvested seed -> flat gradient, not exact, but still a valid block
-    m.seed = 999
+    assert blk["gradientEnabled"] and blk["gradAmplitude"] != [0, 0, 0], blk
+    # seed 0 -> the game draws no gradient, but it is still a valid block
+    m.seed = 0
     b2 = model_to_block(m)
-    assert b2["gradAmplitude"] == [0, 0, 0] and b2["coeffExact"] is False and not b2["gradientEnabled"]
+    assert b2["gradAmplitude"] == [0, 0, 0] and not b2["gradientEnabled"]
     # model values pass through
     m2 = VariantModel.template(); m2.brightnessBase = 1.25; m2.keyColour = [0.2, 0.4, 0.6]
     b3 = model_to_block(m2)
     assert abs(b3["brightnessBase"] - 1.25) < 1e-9 and b3["keyColour"] == [0.2, 0.4, 0.6]
-    # gradient_exact agrees with the block flag
-    assert PreviewBridge.gradient_exact(9, 10) is True
-    assert PreviewBridge.gradient_exact(999, 3) is False
+    assert PreviewBridge.gradient_status(0, 3)["status"] == b2["coeffStatus"] == "off"
 
     # Pattern preview sends the EDITOR'S IN-MEMORY model, not a file path. Exercise the protocol
     # boundary without Blender so a renamed key or a numpy value leaking into JSON is caught here.

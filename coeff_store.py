@@ -1,25 +1,17 @@
-"""The palette-coefficient table, layered and self-updating.
+"""What gradient a palette seed gives, plus the table of captures that cross-check it.
 
-WHY THIS EXISTS. `gradient_coefficients.json` is not a model -- it is measured data, one row per
-(seed, complexity) recovered from a GPU capture. Only 48 of 256 seeds are harvested so far, and the
-seed is hashed (a fit against nine standard PRNG/hash families over ~10k combinations found nothing
-above chance), so the missing ones can only be MEASURED, never derived. That makes the table
-something that grows forever -- which the software has to handle gracefully.
+`lookup` answers EVERY seed from the game's own formula (`vendor/seed_gradient.py`). The captured
+table below it is evidence, not the source: a capture that agrees marks the gradient "measured", and
+one that disagrees is mentioned but never changes the colours shown.
 
-Two layers:
+The table has two layers:
 
     bundled   the table shipped beside the code (the project's own harvest)
     user      the modder's own captures, in a writable folder, taking precedence
 
-A user's harvest therefore survives reinstalling or updating the tool, and contributing back is just
-sending a small JSON. `harvest_blocks.py` already merges a capture into a table; point it at the
-user file (or run `python coeff_store.py --merge <file.json>`) and the running editor picks the new
-rows up on its next lookup -- the loader re-reads whenever either file's mtime changes, so no
-restart is needed.
-
 Every write goes through `coeff_table.commit` (validation, reconciliation, writer lock), the same
-path harvesting uses. Every read validates rows and reports what it skipped, and `lookup` says
-whether a gradient is measured, reconstructed, missing, invalid or disputed.
+path harvesting uses. Every read validates rows and reports what it skipped. The loader re-reads
+whenever either file's mtime changes, so a merge shows up in the running editor.
 
 Run:  python coeff_store.py            -> selftest ok
       python coeff_store.py --status   -> coverage summary
@@ -36,7 +28,7 @@ for _p in (HERE, PARENT):
         sys.path.insert(0, _p)
 
 import coeff_table  # noqa: E402  (the one validator / reconciler / locked writer)
-import export_palette as ep  # noqa: E402  (FREQ_LOW / freq_high: the complexity->frequency rule)
+import seed_gradient  # noqa: E402  (the game's formula)
 
 ENV_COEFFS = "JWE3_COEFFS"
 TOTAL_SEEDS = 256                       # the seed field is capped at 256 (seed census)
@@ -44,12 +36,10 @@ TOTAL_SEEDS = 256                       # the seed field is capped at 256 (seed 
 #: shipped alongside the code -- the project's own harvest
 BUNDLED = os.path.join(HERE, "data", "gradient_coefficients.json")
 
-# Lookup statuses. What the preview may claim depends on which one it got -- see `lookup`.
-MEASURED = "measured"            # a validated row at exactly this (seed, complexity)
-RECONSTRUCTED = "reconstructed"  # seed-only coefficients measured at another complexity
-MISSING = "missing"              # nothing known for this seed: the preview gradient is flat
-INVALID = "invalid"              # rows exist for this seed but fail validation, so none is used
-CONFLICT = "conflict"            # quarantined: contradictory evidence exists for this seed
+# Lookup statuses. The colours come from the game's formula in every case.
+CALCULATED = "calculated"
+MEASURED = "measured"            # calculated, and a capture at this (seed, complexity) agrees
+OFF = "off"                      # seed 0: the game draws no gradient
 
 _cache = {"rows": None, "stamp": None, "invalid": {}, "errors": [], "conflicts": set()}
 
@@ -143,123 +133,52 @@ def conflicts():
     return set(_cache["conflicts"])
 
 
-def _seed_rows(seed):
-    return [r for r in rows().values() if r["seed"] == seed]
-
-
-def _informative(row):
-    """True if this row reveals which channels are FAST. At complexity 0 the fast level equals the
-    slow one, so every channel reads FREQ_LOW and the channel choice is invisible."""
-    return ep.freq_high(row["complexity"]) != ep.FREQ_LOW
-
-
-def _fast_mask(row):
-    return tuple(f != ep.FREQ_LOW for f in row["gradFreq"])
-
-
-def _best_row(seed, complexity=None):
-    """(row, uncertainty) -- the most informative validated row for rebuilding `complexity`.
-
-    Informative rows (complexity >= 1) are preferred; among them the complexity nearest the one
-    asked for, higher on a tie. Seed 196 is why: its complexity-0 row reads [51, 51, 51] while its
-    complexity-1 row reads [51, 102, 102], and rebuilding complexity 2 from the first row lost two
-    fast channels. Selection used to be whichever row came first in the JSON.
-    """
-    cands = _seed_rows(seed)
-    if not cands:
-        return None, None
-    info = [r for r in cands if _informative(r)]
-    target = complexity if complexity is not None else 10 ** 6
-    if info:
-        best = min(info, key=lambda r: (abs(r["complexity"] - target), -r["complexity"]))
-        note = None
-        if len({_fast_mask(r) for r in info}) > 1:
-            note = ("measured complexities disagree on which frequency channels are fast (%s)"
-                    % ", ".join("cx%d %s" % (r["complexity"], r["gradFreq"])
-                                for r in sorted(info, key=lambda r: r["complexity"])))
-        return best, note
-    best = max(cands, key=lambda r: r["complexity"])
-    note = None
-    if complexity is not None and ep.freq_high(complexity) != ep.FREQ_LOW:
-        note = ("only complexity %d is measured, which cannot show which frequency channels "
-                "become fast at complexity %d" % (best["complexity"], complexity))
-    return best, note
-
-
-def _by_seed():
-    return {seed: _best_row(seed)[0] for seed in sorted({r["seed"] for r in rows().values()})}
+def _captured_seeds():
+    return {r["seed"] for r in rows().values()}
 
 
 def lookup(seed, complexity):
-    """What the preview can honestly say about a seed's gradient at a complexity.
+    """The gradient the game uses for a seed at a complexity.
 
     Returns a dict:
-        status             MEASURED / RECONSTRUCTED / MISSING / INVALID / CONFLICT
-        row                coefficients to render with (gradFreq rebuilt when reconstructed), or None
-        source_complexity  complexity the row was measured at, or None
-        uncertain          None, or why the answer may be wrong
-        conflict           True when the seed is quarantined -- the row is the retained incumbent,
-                           which is DISPUTED evidence, never reported as measured
+        status   CALCULATED / MEASURED / OFF
+        row      gradOffset, gradAmplitude, gradFreq, gradPhase
+        note     None, or that a saved capture disagrees with the formula
 
-    A measured gradient says only that these coefficients came from a capture; masks, lighting and
-    unmeasured shader terms can still make the preview differ from the game.
+    This covers the gradient only; masks, lighting and unmeasured shader terms can still make the
+    preview differ from the game.
     """
     seed, complexity = int(seed), int(complexity)
-    disputed = seed in conflicts()
-    exact = rows().get("%d_%d" % (seed, complexity))
-    if exact is not None:
-        return dict(status=CONFLICT if disputed else MEASURED, row=exact,
-                    source_complexity=complexity, uncertain=None, conflict=disputed)
-    best, note = _best_row(seed, complexity)
-    if best is None:
-        bad = sorted(k for k in problems()["invalid"]
-                     if k.split(":", 1)[1].split("_", 1)[0] == str(seed))
-        status = CONFLICT if disputed else (INVALID if bad else MISSING)
-        return dict(status=status, row=None, source_complexity=None,
-                    uncertain=("invalid rows: %s" % ", ".join(bad)) if bad else None,
-                    conflict=disputed)
-    hi = ep.freq_high(complexity)
-    row = dict(best)
-    row["gradFreq"] = [f if f == ep.FREQ_LOW else hi for f in row["gradFreq"]]
-    return dict(status=CONFLICT if disputed else RECONSTRUCTED, row=row,
-                source_complexity=best["complexity"], uncertain=note, conflict=disputed)
-
-
-def coefficients_for(seed, complexity):
-    """(row, exact) for a seed at a complexity, or (None, False) when nothing usable is known.
-
-    Same contract as `export_palette.coefficients_for`, reading the layered table. `exact` is True
-    only for an undisputed measurement at this complexity; use `lookup` for the full status.
-    `gradFreq` is rebuilt because the harvested row's channel selection comes from the seed while
-    the fast level follows the complexity asked for (verified on seed 18: cx1 -> 102, cx2 -> 153 on
-    one channel only).
-    """
-    found = lookup(seed, complexity)
-    return found["row"], found["status"] == MEASURED
+    row = seed_gradient.gradient(seed, complexity)
+    if seed == 0:
+        return dict(status=OFF, row=row, note=None)
+    captured = rows().get("%d_%d" % (seed, complexity))
+    if captured is None:
+        return dict(status=CALCULATED, row=row, note=None)
+    if coeff_table.signature(captured) == coeff_table.signature(row):
+        return dict(status=MEASURED, row=row, note=None)
+    return dict(status=CALCULATED, row=row,
+                note="a saved capture of this seed has other numbers. It was probably misread, or "
+                     "a game update changed the formula. The formula is shown.")
 
 
 def coverage():
     """(harvested_seeds, TOTAL_SEEDS, n_rows, n_user_rows) -- what the UI reports."""
     user, _err = _read(user_table())
-    return len(_by_seed()), TOTAL_SEEDS, len(rows()), len(coeff_table.split_valid(user)[0])
+    return len(_captured_seeds()), TOTAL_SEEDS, len(rows()), len(coeff_table.split_valid(user)[0])
 
 
 def missing_seeds():
-    """Seeds with no coefficients yet -- i.e. what is still worth capturing."""
-    have = set(_by_seed())
+    """Seeds that no capture has confirmed yet. The formula still answers them."""
+    have = _captured_seeds()
     return [s for s in range(TOTAL_SEEDS) if s not in have]
 
 
 def harvested_seeds(complexity=None, exact_only=False):
-    """Sorted seeds that `coefficients_for` can answer -- i.e. that render a real gradient.
+    """Sorted seeds that a capture exists for.
 
-    `complexity` alone changes nothing, since a seed harvested at ANY complexity answers at every
-    complexity with `gradFreq` rebuilt. Pass `exact_only=True` with a complexity to narrow it to
-    seeds MEASURED at that complexity; quarantined seeds are never exact.
-
-    Written for seed substitution: when a shipped FGM names an unharvested seed the preview falls
-    back to a flat gradient, and swapping in a seed from this list -- ideally an exact one at the
-    same complexity -- is what makes the palette visible.
+    `complexity` alone changes nothing. Pass `exact_only=True` with a complexity to narrow it to
+    seeds captured at that complexity; quarantined seeds are never exact.
     """
     if exact_only:
         if complexity is None:
@@ -267,7 +186,7 @@ def harvested_seeds(complexity=None, exact_only=False):
         disputed = conflicts()
         return sorted({r["seed"] for r in rows().values()
                        if r["complexity"] == int(complexity) and r["seed"] not in disputed})
-    return sorted(_by_seed())
+    return sorted(_captured_seeds())
 
 
 class MergeResult(tuple):
@@ -338,10 +257,13 @@ def export(dest, mine_only=True):
 
 def status_text():
     have, total, n_rows, n_user = coverage()
-    text = ("palette coverage: %d/%d seeds harvested (%d rows, %d of them yours)\n"
-            "  bundled: %s\n  yours:   %s\n  missing: %d seeds -- capture them and merge with "
-            "`python coeff_store.py --merge <table.json>`"
-            % (have, total, n_rows, n_user, BUNDLED, user_table(), total - have))
+    differ = sorted(k for k, r in rows().items() if coeff_table.signature(r) !=
+                    coeff_table.signature(seed_gradient.gradient(r["seed"], r["complexity"])))
+    text = ("palette seeds: all %d are calculated with the game's formula, no captures needed\n"
+            "captures: %d seeds (%d rows, %d of them yours), %d rows agree with the formula%s\n"
+            "  bundled: %s\n  yours:   %s"
+            % (total, have, n_rows, n_user, n_rows - len(differ),
+               ", these do not: " + ", ".join(differ) if differ else "", BUNDLED, user_table()))
     found = problems()
     if found["invalid"] or found["errors"]:
         text += "\n  NOT USED: %d invalid row(s)%s" % (
@@ -368,19 +290,16 @@ def selftest():
         assert total == TOTAL_SEEDS and 0 < have <= total and n_user == 0, (have, total, n_user)
         assert n_rows >= have
 
-        # a harvested seed resolves; an absent one does not
-        known = next(int(v["seed"]) for v in r.values())
-        assert coefficients_for(known, 1)[0] is not None
-        assert coefficients_for(9999, 1) == (None, False)
-        assert lookup(9999, 1)["status"] == MISSING
+        # every seed resolves, captured or not
+        assert all(lookup(s, 1)["status"] in (CALCULATED, MEASURED) for s in range(1, total))
+        assert lookup(0, 1)["status"] == OFF
         assert all(0 <= s < TOTAL_SEEDS for s in missing_seeds())
         assert len(missing_seeds()) == total - have
         hs = harvested_seeds()
         assert len(hs) == have and hs == sorted(hs) and not set(hs) & set(missing_seeds())
-        assert all(coefficients_for(s, 1)[0] is not None for s in hs)
         ex = harvested_seeds(1, exact_only=True)
         assert set(ex) <= set(hs)
-        assert all(coefficients_for(s, 1)[1] is True for s in ex)
+        assert all(lookup(s, 1)["status"] == MEASURED for s in ex)
         try:
             harvested_seeds(exact_only=True)
         except ValueError:
@@ -392,10 +311,10 @@ def selftest():
         def row(seed, cx=1, off=200, freq=(51, 102, 51)):
             return {"seed": seed, "complexity": cx, "gradOffset": [off] * 3,
                     "gradAmplitude": [150] * 3, "gradFreq": list(freq), "gradPhase": [100] * 3}
-        free = next(s for s in range(TOTAL_SEEDS) if s not in hs)
+        free = next(s for s in range(1, TOTAL_SEEDS) if s not in hs)
         res = merge({"%d_1" % free: row(free), "junk_1": {"seed": 1}}, dest=user_table())
         assert (res.added, res.rejected) == (1, 1) and "junk_1" in res.rejected_rows, tuple(res)
-        assert lookup(free, 1)["status"] == MEASURED
+        assert lookup(free, 1)["note"], "a made-up capture must be reported as disagreeing"
         again = merge({"%d_1" % free: row(free)}, dest=user_table())
         assert again.added == 0 and not again.conflicts, tuple(again)        # idempotent
 
@@ -405,12 +324,6 @@ def selftest():
         other = os.path.join(scratch, "other.json")
         got = merge(shared, dest=other)
         assert (got.added, got.rejected) == (1, 0), tuple(got)
-
-        # the layered result still agrees with export_palette for a bundled measured row
-        mine = coefficients_for(known, r["%d_%d" % (known, next(
-            v["complexity"] for v in r.values() if v["seed"] == known))]["complexity"])[0]
-        theirs = [v for v in ep.available().values() if v["seed"] == known]
-        assert theirs and mine["gradOffset"] == theirs[0]["gradOffset"], (mine, theirs)
     finally:
         if old is None:
             os.environ.pop(ENV_COEFFS, None)

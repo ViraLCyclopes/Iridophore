@@ -18,7 +18,7 @@ import sys
 bl_info = {
     "name": "JWE3 Variant Tools",
     "author": "VariantEditor",
-    "version": (1, 9, 0),
+    "version": (1, 10, 0),
     "blender": (4, 5, 0),
     "location": "File > Import > JWE3 Variant (.fgm)",
     "description": "Import a JWE3 dinosaur variant .fgm onto an imported mesh (builds the real "

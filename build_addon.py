@@ -76,6 +76,7 @@ def selftest():
     # the pieces without which the add-on cannot work
     for required in ("__init__.py", "blender_listener.py", "preview_assets.py", "fgm_io.py",
                      "coeff_store.py", "vendor/blender_layer_nodes.py", "vendor/_paths.py", "bake_layers.py",
+                     "vendor/seed_gradient.py",
                      "data/gradient_coefficients.json", "data/swatch_params.json",
                      # runtime modules the editor and harvesting tools import
                      "safe_write.py", "document_state.py", "coeff_table.py", "coeff_review.py",

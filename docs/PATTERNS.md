@@ -147,8 +147,7 @@ anywhere on disk**. Container 300's only bindless resource is `T0`, a
 > already identified in `jwe3-blender-reproduction` as "a patterning base index", which is the
 > natural handle into that heap.
 
-This is the *good* case: unlike seeds — which are unreachable because the bake is unknown
-(`jwe3-seed-hash-dead-end`) — the pattern's key data is fully present in the FGM, so the bake is
+This is the *good* case: the pattern's key data is fully present in the FGM, so the bake is
 reproducible from first principles. **Patterns are freely authorable in a way palettes are not.**
 
 ### Colour-space note — MEASURED
