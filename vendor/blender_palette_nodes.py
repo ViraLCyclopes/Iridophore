@@ -24,11 +24,8 @@ TWO THINGS THAT ARE EASY TO GET WRONG:
 *   **The final combine is an overlay, not a mix**, and the base is nudged down by 1/255 first.
     Blender's Mix node in OVERLAY mode at factor 1 is the same formula.
 
-WHAT LIMITS THIS: the twelve gradient coefficients are baked from (seed, complexity) on the CPU
-and appear in no game file, so a variant is only renderable in accurate colour if its pair has been
-harvested from a RenderDoc capture. `export_palette.py report <species>` says which. With no
-coefficients the group still works -- amplitude 0 and offset 255 give a flat mid-grey gradient, so
-you see the base grade alone and nothing is invented.
+The twelve gradient numbers come from (seed, complexity) through the game's own formula, see
+`seed_gradient.py`. Seed 0 has no gradient, in the game too: you see the base grade alone.
 """
 import json
 import math
@@ -295,7 +292,7 @@ def apply_to(mat, block, colour_weight=None):
     pg.width = 240
     pg.label = (f"{block['species']} v{block['variant']:02d} seed {block['seed']}"
                 f"/{block['complexity']}"
-                + ("" if block["gradientEnabled"] else "  (NO COEFFS - base grade only)"))
+                + ("" if block["gradientEnabled"] else "  (seed 0: no gradient)"))
     nt.links.new(src.outputs[2], pg.inputs["Albedo"])
     base = nt.nodes.get(mat.get("jwe3_base_node", ""))
     if base is not None and "RawDiffuse" in base.outputs:
@@ -385,11 +382,11 @@ def selftest():
         assert abs(sum(r) - sum(rows[0])) < 1e-12
     assert set(rows[1]) == set(rows[0]), "rows must be cyclic shifts"
 
-    # with no coefficients the group must still build and must NOT create a gradient path
+    # with the gradient off the group must still build and must NOT create a gradient path
     flat = dict(blk, gradientEnabled=False)
     g2 = palette_group(flat, name="JWE3_Palette_selftest_flat")
     assert not any(n.type == "MATH" and n.operation == "COSINE" for n in g2.nodes), \
-        "a variant with no harvested coefficients must not get a cosine gradient"
+        "a variant with the gradient off must not get a cosine gradient"
     assert any(n.type == "MATH" and n.operation == "COSINE" for n in g.nodes)
 
     for n in ("JWE3_Palette_selftest", "JWE3_Palette_selftest_flat"):

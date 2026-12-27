@@ -63,10 +63,10 @@ class Review(unittest.TestCase):
         self.assertEqual(sorted(found), ["157", "30"])
         self.assertEqual(os.listdir(self.dir), before, "audit must not write")
         cs.rows(force=True)
-        self.assertEqual(cs.lookup(157, 1)["status"], cs.MEASURED, "unflagged until quarantined")
+        self.assertNotIn(157, cs.conflicts(), "unflagged until quarantined")
         coeff_review.quarantine_audit(self.user, self.bundled_path)
         cs.rows(force=True)
-        self.assertEqual(cs.lookup(157, 1)["status"], cs.CONFLICT)
+        self.assertIn(157, cs.conflicts())
         self.assertEqual(ct.read_table(self.user), {"157_1": row(157, phase=13)}, "no row may change")
 
     def test_resolution_accepts_a_consistent_set_and_masks_rejected_shipped_rows(self):
@@ -81,23 +81,20 @@ class Review(unittest.TestCase):
         rec = ct.resolve_conflict(self.user, self.bundled, 157, [mine], reason="re-captured twice")
         self.assertEqual(len(rec["rejected"]), 1)
         cs.rows(force=True)
-        got = cs.lookup(157, 1)
-        self.assertEqual(got["status"], cs.MEASURED)
-        self.assertEqual(got["row"]["gradPhase"], [13] * 3)
+        self.assertNotIn(157, cs.conflicts())
+        self.assertEqual(cs.rows()["157_1"]["gradPhase"], [13] * 3)
         report = ct.read_report(self.user)
         self.assertNotIn("157", report["conflicts"])
         self.assertEqual(report["resolutions"][-1]["reason"], "re-captured twice")
         self.assertEqual(json.loads(self.lines()[-1])["kind"], "resolution")
 
-    def test_rejecting_a_shipped_row_hides_it_across_complexities(self):
+    def test_rejecting_a_shipped_row_hides_it(self):
         coeff_review.quarantine_audit(self.user, self.bundled_path)
         entries = ct.read_report(self.user)["conflicts"]["30"]
         keep = [i for i, e in enumerate(entries) if e["key"] == "30_1"]
         ct.resolve_conflict(self.user, self.bundled, 30, keep, reason="30_5 misattributed")
         cs.rows(force=True)
         self.assertNotIn("30_5", cs.rows())
-        self.assertEqual(cs.lookup(30, 5)["status"], cs.RECONSTRUCTED)
-        self.assertEqual(cs.lookup(30, 5)["source_complexity"], 1)
 
     def test_reobserving_a_rejected_row_requarantines_the_seed(self):
         ct.atomic_json(self.user, {"157_1": row(157, phase=13)})

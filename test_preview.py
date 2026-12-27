@@ -539,30 +539,40 @@ class Skins(Scratch):
         self.assertEqual(self.fake.builds, [])
 
 
-class Badges(unittest.TestCase):
-    def test_each_coefficient_status_has_a_distinct_honest_label(self):
+class Gradients(unittest.TestCase):
+    def test_each_gradient_status_has_its_own_honest_label(self):
         qapp()
         from editor_ui import VariantEditorWindow
         w = VariantEditorWindow(bridge=None)
         seen = {}
-        cases = {"measured": dict(status="measured", source_complexity=1, uncertain=None),
-                 "reconstructed": dict(status="reconstructed", source_complexity=1, uncertain=None),
-                 "uncertain": dict(status="reconstructed", source_complexity=0,
-                                   uncertain="only complexity 0 is measured"),
-                 "missing": dict(status="missing", source_complexity=None, uncertain=None),
-                 "invalid": dict(status="invalid", source_complexity=None, uncertain=None),
-                 "conflict": dict(status="conflict", source_complexity=1, uncertain=None)}
+        cases = {"measured": dict(status="measured", note=None),
+                 "calculated": dict(status="calculated", note=None),
+                 "contradicted": dict(status="calculated", note="a saved capture differs"),
+                 "off": dict(status="off", note=None)}
         for name, found in cases.items():
             with mock.patch.object(VariantEditorWindow, "_gradient_status", return_value=found):
                 w._refresh_badge()
             seen[name] = (w.badge_label.text(), w.badge_label.toolTip())
-        self.assertEqual(len({t for t, _ in seen.values()}), len(cases), seen)
-        self.assertNotIn("flat", seen["reconstructed"][1])
-        self.assertIn("uncertain", seen["uncertain"][0])
-        self.assertIn("only complexity 0", seen["uncertain"][1])
-        self.assertIn("disputed", seen["conflict"][0])
-        self.assertIn("coefficients only", seen["measured"][1], "must not promise the whole preview")
         w.close()
+        self.assertEqual(len({t for t, _ in seen.values()}), len(cases), seen)
+        self.assertIn("a saved capture differs", seen["contradicted"][1])
+        self.assertIn("Seed 0", seen["off"][1])
+        for name in ("measured", "calculated"):
+            self.assertIn("gradient only", seen[name][1], "must not promise the whole preview")
+
+    def test_a_seed_nobody_captured_shows_its_gradient(self):
+        from palette_preview import ramp
+        from preview_bridge import model_to_block
+        from variant_model import VariantModel
+        with mock.patch("coeff_store.rows", return_value={}):
+            block = model_to_block(VariantModel(seed=191, complexity=2))
+        self.assertTrue(block["gradientEnabled"])
+        self.assertGreater(len(set(ramp(block, steps=32))), 1)
+
+    def test_seed_zero_has_no_gradient_like_the_game(self):
+        from preview_bridge import model_to_block
+        from variant_model import VariantModel
+        self.assertFalse(model_to_block(VariantModel(seed=0, complexity=2))["gradientEnabled"])
 
 
 if __name__ == "__main__":

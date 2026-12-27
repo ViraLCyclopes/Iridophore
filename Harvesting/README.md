@@ -4,9 +4,9 @@
 > write (`gradient_coefficients.json`, `seedsweep_manifest.json`, …) stays in the Variant Research
 > folder two levels up — only the tools live here.
 
-**Every seed anyone captures makes the tool better for everyone.** This is the one part of JWE3's
-dinosaur colour model that cannot be computed — it has to be measured, one seed at a time, and the
-table is shared.
+> **You do not need this any more.** Since 1.10.0 the editor calculates every seed with the game's own formula
+> (`vendor/seed_gradient.py`). A capture now only checks that formula, for example after a game update. Installing a sweep
+> modifies game files. Everything below describes the tools as they were when seeds had to be measured.
 
 - [Why this is needed](#why-this-is-needed)
 - [Where the numbers come from](#where-the-numbers-actually-come-from)
@@ -41,10 +41,7 @@ labelled `gradient: missing`. A seed captured at a different complexity is `reco
 contradictory captures is `disputed` until reviewed. In game the colour is always correct; only the
 preview is limited.
 
-**These cannot be predicted.** The seed is hashed: ~10,000 combinations of nine standard hash/PRNG
-families were tested against all 48 known seeds and the best result was 3/48, which is pure chance.
-Neighbouring seeds differ as much as random pairs, so interpolation is out too. Measurement is the
-only way.
+That was the state before the formula was found. It is a 32-bit hash put through `sin()`.
 
 ## Updated scanner workflow
 

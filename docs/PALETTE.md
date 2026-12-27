@@ -224,7 +224,10 @@ parameter names:
 | `u_globalColourWeight1..16` | `pGlobalColouringWeight_00..15` |
 | `u_globalKeyType` | `pKeyColourMaskType` |
 
-## What is still missing
+## What was missing, solved 2026-12-27
+
+> The game's code was read (JWE3.exe 1.6.4, function RVA 0xFBE870). `vendor/seed_gradient.py` computes the twelve
+> numbers for any seed and complexity. The rest of this section is history.
 
 **seed -> the twelve 10-bit coefficients.** Baked CPU-side, so it is in the game executable, not
 in any shader or asset. Three routes, cheapest first:

@@ -73,15 +73,14 @@ SPEC = [
 # `keyBlend` decides which one it ends up on.
 TOOLTIPS = {
     "seed": (
-        "Chooses the palette. NOT a colour: it is an index into a table baked inside the game "
-        "executable, which maps (seed, complexity) to twelve cosine-gradient coefficients.\n\n"
-        "Only seeds that have been HARVESTED from a capture have known coefficients. An "
-        "unharvested seed grades FLAT -- which looks identical to 'not graded at all', so check "
-        "the gradient badge before concluding a setting does nothing."),
+        "Chooses the palette. NOT a colour: the game scrambles this number into a colour gradient, "
+        "so neighbouring seeds look nothing alike.\n\n"
+        "Every seed shows its real gradient here, calculated with the game's own formula. Seed 0 "
+        "turns the gradient off."),
     "complexity": (
-        "The other half of the palette lookup: coefficients come from (seed, complexity), not "
-        "from the seed alone. The same seed at a different complexity is a different palette.\n\n"
-        "Higher values generally mean a busier gradient with more cycles across the body."),
+        "How fast the gradient's fast channels cycle; the seed decides which channels those are. "
+        "Higher values mean a busier gradient with more cycles across the body. The game stops "
+        "counting at 10."),
     "keyThreshold": (
         "Divides the distance between each texel's RAW base diffuse and the key colour.\n\n"
         "Bigger = more of the animal counts as 'near' the key colour. Together with key tolerance "
@@ -461,8 +460,7 @@ class _PaletteStrip(QtWidgets.QWidget):
     """Live colour ramp for the current settings, computed locally -- no Blender needed.
 
     Left edge is height 0, right edge height 1, which is roughly belly-to-back on the model. When
-    the seed has no harvested coefficients the ramp is a single flat colour and says so, rather than
-    quietly showing something that looks like a real palette.
+    the seed is 0 the game draws no gradient, so the ramp is a single flat colour and says so.
     """
 
     def __init__(self, parent=None):
@@ -1341,11 +1339,11 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
             "JWE3's palette is a COSINE GRADIENT, the same form popularised by Inigo Quilez and\n"
             "used by thi.ng/gradients:\n\n"
             "    colour(t) = a + b * cos(2pi * (c*t + d))\n\n"
-            "and the FGM stores exactly those four coefficients per channel:\n"
+            "and the game works out those four numbers per channel from the seed and complexity:\n"
             "    a = gradOffset/511      b = gradAmplitude/511\n"
             "    c = gradFreq            d = gradPhase/511\n\n"
             "So a variant's palette IS a set of IQ coefficients, and this is their graph. A flat\n"
-            "line means zero amplitude -- an unharvested seed, not a black palette.")
+            "line means zero amplitude -- seed 0, not a black palette.")
         lay.addWidget(self.palette_graph)
         self.palette_strip = _PaletteStrip()
         self.palette_strip.setToolTip(
@@ -1521,42 +1519,32 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
 
     # -- badges ------------------------------------------------------------
     def _refresh_badge(self):
-        """Gradient evidence badge: measured / reconstructed / missing / invalid / disputed.
+        """Gradient badge: calculated / measured / off.
 
-        Says only what the COEFFICIENTS are. Even a measured gradient does not promise the whole
-        preview matches the game -- masks, lighting and unmeasured shader terms still differ.
+        Says only what the GRADIENT is. It does not promise the whole preview matches the game --
+        masks, lighting and unmeasured shader terms still differ.
         """
-        found = self._gradient_status(self.model.seed, self.model.complexity)
-        status = (found or {}).get("status")
-        note = (found or {}).get("uncertain")
-        caveat = ("\nThis describes the gradient coefficients only; masks, lighting and "
-                  "unmeasured shader terms can still differ from the game.")
+        found = self._gradient_status(self.model.seed, self.model.complexity) or {}
+        status, note = found.get("status"), found.get("note")
+        caveat = ("\nThis is about the gradient only; masks, lighting and unmeasured shader terms "
+                  "can still differ from the game.")
         if status == "measured":
             text, colour = "gradient: measured", "success"
-            tip = "coefficients measured from a capture at this seed and complexity." + caveat
-        elif status == "reconstructed":
-            text, colour = "gradient: reconstructed", "warn"
-            tip = ("seed %d measured at complexity %s; frequencies rebuilt for complexity %d."
-                   % (self.model.seed, found.get("source_complexity"), self.model.complexity))
+            tip = ("calculated with the game's own formula, and a capture from the game agrees."
+                   + caveat)
+        elif status == "calculated":
+            text, colour = "gradient: calculated", "success"
+            tip = "calculated with the game's own formula for this seed and complexity."
             if note:
-                text += " (uncertain)"
-                tip += "\nUNCERTAIN: " + note
+                text, colour = text + " (a capture differs)", "warn"
+                tip += "\n" + note
             tip += caveat
-        elif status == "missing":
-            text, colour = "gradient: missing", "warn"
-            tip = ("no coefficients for this seed: the preview gradient is flat. In game the "
-                   "gradient is still there.")
-        elif status == "invalid":
-            text, colour = "gradient: invalid data", "error"
-            tip = "rows for this seed exist but fail validation and are not used." + (
-                "\n" + note if note else "")
-        elif status == "conflict":
-            text, colour = "gradient: disputed", "error"
-            tip = ("contradictory captures exist for this seed; the retained row is shown but is "
-                   "NOT confirmed. Review the quarantine in the harvest report.")
+        elif status == "off":
+            text, colour = "gradient: off", "text_muted"
+            tip = "Seed 0 turns the gradient off, in the game too. Any other seed has one."
         else:
             text, colour = "gradient: unknown", "text_muted"
-            tip = "could not load the harvested coefficient table"
+            tip = "could not load the seed formula"
         self.badge_label.setText(text)
         self.badge_label.setStyleSheet("color: %s;" % theme.COLOURS[colour])
         self.badge_label.setToolTip(tip)
@@ -1570,8 +1558,7 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
             from preview_bridge import model_to_block
             block = model_to_block(self.model)
             colours = ramp(block, steps=96)
-            note = ("no coefficients for seed %d â€” flat (in game the gradient is still there)"
-                    % self.model.seed) if is_flat(block) else ""
+            note = "seed 0 has no gradient, in the game too" if is_flat(block) else ""
         except Exception as e:
             self.palette_strip.set_ramp([], "colour preview unavailable: %s" % e)
             if hasattr(self, "palette_graph"):
@@ -1618,18 +1605,8 @@ class VariantEditorWindow(QtWidgets.QMainWindow):
             return None
 
     @staticmethod
-    def _gradient_exact(seed, complexity):
-        """True/False, or None if the coefficient table can't be loaded (bridge import is lazy so
-        this module stays importable without export_palette present)."""
-        try:
-            from preview_bridge import PreviewBridge
-            return PreviewBridge.gradient_exact(seed, complexity)
-        except Exception:
-            return None
-
-    @staticmethod
     def _gradient_status(seed, complexity):
-        """`coeff_store.lookup` result, or None if the coefficient table can't be loaded."""
+        """`coeff_store.lookup` result, or None if it can't be loaded."""
         try:
             from preview_bridge import PreviewBridge
             return PreviewBridge.gradient_status(seed, complexity)
@@ -1786,24 +1763,27 @@ def selftest():
     w.set_field("keyColour", [0.274, 0.5, 1.0])
     assert w.model.keyColour == [0.274, 0.5, 1.0], w.model.keyColour
 
-    # badge tracks the harvested-seed table
+    # badge tracks the seed
     w.load_model(VariantModel.template())
     w.set_field("seed", 9); w.set_field("complexity", 10)
     assert "measured" in w.badge_label.text(), w.badge_label.text()
-    w.set_field("seed", 999)
-    assert "missing" in w.badge_label.text(), w.badge_label.text()
+    for seed in range(1, 256, 17):                 # captured or not, every seed is answered
+        w.set_field("seed", seed)
+        assert w.badge_label.text().startswith(("gradient: calculated", "gradient: measured")), seed
+    w.set_field("seed", 0)
+    assert "off" in w.badge_label.text(), w.badge_label.text()
 
     # the live colour ramp tracks edits, with no Blender anywhere in sight
     w.load_model(VariantModel(seed=9, complexity=10))
     before = list(w.palette_strip._colours)
-    assert len(before) == 96 and len(set(before)) > 1, "harvested seed must give a varying ramp"
+    assert len(before) == 96 and len(set(before)) > 1, "a seed must give a varying ramp"
     w.set_field("brightnessPalette", 3.0)
     assert w.palette_strip._colours != before, "ramp must follow an edit"
-    w.set_field("seed", 999)                       # unharvested -> flat, and it says so
-    assert len(set(w.palette_strip._colours)) == 1, "unharvested seed should be flat"
-    assert "no coefficients" in w.palette_strip._note, w.palette_strip._note
+    w.set_field("seed", 0)                         # no gradient -> flat, and it says so
+    assert len(set(w.palette_strip._colours)) == 1, "seed 0 should be flat"
+    assert "seed 0" in w.palette_strip._note, w.palette_strip._note
     w.set_field("seed", 9)
-    assert w.palette_strip._note == "", "note must clear when coefficients exist"
+    assert w.palette_strip._note == "", "note must clear for any other seed"
 
     # The Variant tab scrolls, and the window can shrink well below its content height. The
     # Pattern tab changed the central widget from the scroll area itself to a QTabWidget, so test

@@ -1,7 +1,6 @@
 # JWE3 Variant Editor
 
 **Get it:** green **Code ▸ Download ZIP** button, then install that zip in Blender like any add-on.
-Extract it anywhere if you also want the harvesting tools.
 
 DISCLAIMER: THIS PROJECT WAS MADE WITH THE HELP OF CLAUDE CODE. THIS IS TO GIVE EVERYONE WHO USES THIS A HEADS UP. 
 
@@ -30,8 +29,7 @@ import window.
 | See the bare skin layers, no variant | *File ▸ Import ▸ JWE3 Material Layers (.dinosaurmateriallayers)* |
 | Change a variant with sliders | Press <kbd>N</kbd> in the 3D view ▸ **JWE3** ▸ **Edit with Sliders** |
 | Get finished maps for Substance Painter | **Bake Layer Maps** in the same panel ([guide](docs/NORMAL_BAKING.md)). Blender's own Bake button gives wrong edges |
-| Capture new palette seeds | `python Harvesting/harvest_gui.py`: guided, with backups and one-click restore |
-| Understand the whole workflow | **[docs/GUIDE.md](docs/GUIDE.md)**: setup, Blender, judging colour, harvesting, troubleshooting |
+| Understand the whole workflow | **[docs/GUIDE.md](docs/GUIDE.md)**: setup, Blender, judging colour, troubleshooting |
 
 ### If something is wrong
 
@@ -72,21 +70,13 @@ python variant_editor.py
 python variant_editor.py "D:\Extracted\Baryonyx\Female\baryonyx_variant_01_00.fgm"
 ```
 
-## Harvesting palette seeds
+## Palette seeds
 
-`python Harvesting/harvest_gui.py` walks a whole capture pass: prepare a sweep → spawn and capture
-→ harvest → restore. It shows your seed coverage, and whenever your game files are modified it
-shows a red banner with **Restore** one click away, in every state. Any step is reachable directly
-from the action bar; disabled buttons say why in their tooltip.
+Every seed shows its real colours. Since 1.10.0 the editor calculates them with the game's own formula, read from the game's
+code (`vendor/seed_gradient.py`), so **no seed has to be captured any more**.
 
-**It modifies game OVL files** when you install a sweep. Every file of each target OVL family is
-hashed and backed up, edits are verified on staged copies before anything is deployed, and the run is
-journaled so restore puts back exactly what changed — leaving alone anything a game update changed
-since. It refuses to install over an unrestored sweep or while the game is running. Steam ▸
-Properties ▸ Installed Files ▸ Verify integrity is the fallback.
-
-Harvests are shareable — export yours, merge someone else's. Pooling captures is much the fastest
-way to finish the remaining seeds.
+The old capture tools are still in `Harvesting/`. They are only useful to check the formula after a game update, and they
+**modify game files** while a sweep is installed ([guide](Harvesting/README.md)).
 
 > **Why not cobra-tools' own FGM import?** It creates a **stub** material — `use_nodes = False`,
 > flat 0.8 grey. It does not build the JWE3 layer stack or the palette grade, so it cannot show you
@@ -152,43 +142,19 @@ defaults, which looked like "the importer stopped updating".)
 carry seed 0, all brightness/saturation 1.0 and paletteScale 0.0 — it is *meant* to look like the
 plain base texture. That is data, not a failure.
 
-## Palette seeds — shared, and growing
-
-The measured-vs-missing split above is a **data** limit, not a code one, and it improves every time
-anyone captures a seed. Check your coverage:
-
-```
-python coeff_store.py --status        ->  palette coverage: 48/256 seeds harvested
-```
-
-Someone sent you seeds? One command, and the open editor picks them up with no restart:
-
-```
-python coeff_store.py --merge their_seeds.json
-```
-
-Your seeds live in your own folder (`%LOCALAPPDATA%\JWE3VariantTools\`), so updating or reinstalling
-the tool never loses them, and your rows override the bundled ones.
-
-**→ [Harvesting/README.md](Harvesting/README.md)** — installing RenderDoc, how the coefficients are
-recovered from a capture, a step-by-step harvest (including which dinosaurs to spawn), how to share
-yours back, and how to test all of it yourself.
-
 ## Accuracy of the preview
 
 | | preview |
 |---|---|
 | **Grade** (brightness, saturation, hue rotation, key colour, palette scale/offset/strength) | computed from the FGM |
-| **Gradient** — the badge next to the Build button says which case you are in: | |
-| `gradient: measured` (green) | coefficients captured at this exact seed **and** complexity |
-| `gradient: reconstructed` (amber) | seed captured at another complexity; frequencies rebuilt. `(uncertain)` when only complexity 0 was captured, which cannot show which channels become fast |
-| `gradient: missing` (amber) | seed never captured — flat gradient |
-| `gradient: invalid data` (red) | rows exist but fail validation and are not used |
-| `gradient: disputed` (red) | contradictory captures are quarantined — see `python coeff_review.py` |
+| **Gradient** (seed, complexity) | computed with the game's own formula. The label next to the Build button says which case you are in: |
+| `gradient: calculated` (green) | the formula's result for this seed and complexity |
+| `gradient: measured` (green) | the same, and a capture from the game agrees |
+| `gradient: calculated (a capture differs)` (amber) | the formula is shown; a saved capture has other numbers, so it was probably misread |
+| `gradient: off` (grey) | seed 0. The game draws no gradient either |
 
-"Measured" describes the **coefficients only**. Masks, lighting and shader terms that have not been
-measured can still make the preview differ from the game, so compare equivalent albedo views before
-calling a preview game-accurate.
+This is about the **gradient only**. Masks, lighting and shader terms that have not been measured can still make the preview
+differ from the game, so compare equivalent albedo views before calling a preview game-accurate.
 
 The **Preview target** box shows what the next Build will use: the Blender object and the species
 it resolved (and whether that came from the mesh name or the Species box), where the **masks** come
@@ -196,10 +162,7 @@ from, the **Skin layers**, and the cosmetic **Skin**. A texture folder is only u
 whose masks it holds, and a skin is never applied to a different species — it is cleared, with a
 message, and **Clear skin** removes it by hand.
 
-**In-game colour is always correct regardless of the badge** — the approximation is a limitation of
-the *preview*, not of the file you save. The exact-seed set grows on its own as
-`../gradient_coefficients.json` accumulates more harvested seeds; nothing here needs updating when
-it does.
+**In-game colour is always correct**: any difference is a limitation of the *preview*, not of the file you save.
 
 ## What is editable
 

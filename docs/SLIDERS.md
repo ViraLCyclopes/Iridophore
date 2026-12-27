@@ -42,17 +42,12 @@ Three things follow that are worth internalising before touching anything:
 | **Seed** | `u_globalPaletteSeed` |
 | **Complexity** | `u_globalPaletteMaximumComplexity` |
 
-The seed is **not a colour**. It is an index into a table baked inside the game executable that
-maps **(seed, complexity)** — both together, never the seed alone — to twelve signed 10-bit
-coefficients describing a cosine gradient. The same seed at a different complexity is a different
-palette.
+The seed is **not a colour**. The game scrambles it into twelve numbers that describe a cosine gradient,
+so neighbouring seeds look nothing alike. The editor uses the game's own formula
+(`vendor/seed_gradient.py`), so every seed shows its real gradient. **Seed 0 turns the gradient off.**
 
-Because that bake happens in the executable, the coefficients cannot be read off disk. They are
-recovered by harvesting them from a GPU capture. **A seed that has not been harvested grades
-FLAT**, and a flat grade looks exactly like "this setting does nothing" — check the gradient badge
-in the editor before concluding a control is broken.
-
-Higher complexity generally means a busier gradient with more cycles across the body.
+Complexity sets how fast the gradient's fast channels cycle; the seed decides which channels those are.
+Higher means a busier gradient with more cycles across the body. The game stops counting at 10.
 
 ---
 

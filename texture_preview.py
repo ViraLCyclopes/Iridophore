@@ -69,7 +69,7 @@ def key_blend(block, key_source):
 
 
 def _gradient_at_ts(block, ts):
-    """The cosine palette at `ts`, or None when there are no coefficients.
+    """The cosine palette at `ts`, or None when the gradient is off.
 
     `ts` may be a scalar -> (3,), or a per-texel (H, W) array -> (H, W, 3). The array form is the
     one the shader actually uses: the palette is driven by the COMPOSITED LAYER HEIGHT per texel,
@@ -330,7 +330,7 @@ def selftest():
                 want = pp.predicted_at_ts(block, ts, albedo=list(px[j, i]), key_blend=kb)
                 assert np.allclose(got[j, i], want, atol=1e-6), (height, got[j, i], want)
 
-    # 3. a flat (unharvested) palette must still grade -- it just loses the gradient
+    # 3. a flat palette (seed 0) must still grade -- it just loses the gradient
     flat = dict(block, gradientEnabled=False)
     assert np.isfinite(grade_image(px, flat)).all()
 
